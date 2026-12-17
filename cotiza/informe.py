@@ -102,26 +102,29 @@ def _pagina(fila):
     return marca[1] if marca else ""
 
 
-def _fila(i, fila, diferente, par):
+def _fila(i, fila, diferente, par, erp):
+    um_origen = f'<small>Original {_texto(fila["um_origen"])}</small>' if fila.get("um_origen") else ""
     cantidad, precio = Decimal(fila["cantidad"]), Decimal(fila["precio"])
     parcial = fila["subtotal"]
     calculado = redondear(cantidad * precio)
+    importe_erp = erp.get(str(i))
+    etiqueta_erp = f'<small class="delta">ERP {_numero(importe_erp)}</small>' if importe_erp is not None else ""
     origen = fila.get("origen") or (f'Pág. {_pagina(fila)}' if _pagina(fila) else "")
     marca = f'<small class="par">Coincide con fila {par}</small>' if par else ""
     grupo = _texto(fila.get("agrupador"))
     codigo = f'<small>Cód. {_texto(fila["codigo"])}</small>' if fila.get("codigo") else ""
     # Mantenemos hasta diez decimales de origen para sumar los resultados de un filtro.
     importe = int(Decimal(parcial) * 10**10)
-    return f"""<tr data-dif="{int(diferente)}" data-par="{int(bool(par))}"
-       data-um="{_texto(fila['um'])}" data-pag="{escape(_pagina(fila))}" data-importe="{importe}">
+    return f"""<tr data-dif="{int(diferente)}" data-par="{int(bool(par))}" data-erp="{int(bool(etiqueta_erp))}"
+       data-cambio="{int(bool(um_origen))}" data-um="{_texto(fila['um'])}" data-pag="{escape(_pagina(fila))}" data-grupo="{grupo}" data-importe="{importe}">
        <th scope="row">{_texto(fila.get('item'))}<small>Fila {i}</small>{marca}</th>
        <td class="grupo">{grupo}{codigo}</td>
        <td class="descripcion">{_texto(fila['descripcion'])}<small>{escape(origen)}</small></td>
-       <td data-label="UM">{_texto(fila['um'])}</td>
+       <td data-label="UM">{_texto(fila['um'])}{um_origen}</td>
        <td data-label="Metrado">{_numero(cantidad)}</td>
        <td data-label="P. unitario">{_numero(precio)}</td>
        <td data-label="Archivo">{_numero(parcial)}</td>
-       <td data-label="Cálculo">{_numero(calculado)}</td>
+       <td data-label="Cálculo">{_numero(calculado)}{etiqueta_erp}</td>
        <td data-label="Diferencia">{_diferencia(calculado, parcial)}</td>
     </tr>"""
 
@@ -133,6 +136,39 @@ def _selector(campo, titulo, valores, prefijo=""):
     return f'<select id="{campo}" aria-label="{titulo}"><option value="">{titulo}</option>{opciones}</select>'
 
 
+def _referencia(cotejo):
+    if not cotejo:
+        return ""
+    datos=cotejo["datos"]
+    def celda(f):
+        if not f:
+            return "—"
+        return (f"<b>{_texto(f['agrupador'])}</b><br>{_texto(f['descripcion'])}"
+                f"<small>{_texto(f['codigo'])} · {_numero(f['cantidad'])} {_texto(f['um'])}"
+                f" × S/ {_numero(f['precio'])}</small>")
+    cambios = []
+    for n, original, fuente, estado in cotejo["filas"]:
+        if estado=="Coincide":
+            continue
+        cambios.append(f"""<tr><th>{_texto(n)}</th><td>{celda(original)}</td>
+            <td>{_texto(fuente['item'] if fuente else '')}</td><td>{celda(fuente)}</td>
+            <td>{_texto(estado)}</td></tr>""")
+    return f"""<section class="panel" id="ficha">
+      <h2>Comparación con la ficha guardada</h2>
+      <p>Consulta del {_texto(cotejo['consulta'])} · {cotejo['cantidad']} partidas en el ERP.
+      La ficha del {_texto(datos['Fecha'])} tiene {_numero(datos['CostoIndirecto'],0)} % de gastos generales,
+      {_numero(datos['Utilidad'],0)} % de utilidad y un total sin IGV de
+      <b>S/ {_numero(datos['TotalAfecto'])}</b>.</p>
+      <p>{cotejo['coinciden']} filas coinciden por cantidad, precio y orden.
+      De ellas, {cotejo['grupos']} tienen el mismo agrupador al normalizar espacios, signos y tildes.</p>
+      <details><summary>Revisar diferencias y filas sin par ({len(cambios)})</summary>
+      <p class="nota">La asociación es orientativa. Puede haber cantidades y precios repetidos.
+      Solo se compara el tramo digitado, sin tomar los datos de la ficha para modificar el presupuesto.</p>
+      <div class="comparacion"><table><thead><tr><th>Fila ERP</th><th>Guardado en el ERP</th>
+      <th>Ítem</th><th>Archivo de origen</th><th>Revisar</th></tr></thead>
+      <tbody>{''.join(cambios)}</tbody></table></div></details></section>"""
+
+
 def _partidas(partidas, control):
     diferencias = set(control["diferencias"])
     pares = {}
@@ -140,20 +176,28 @@ def _partidas(partidas, control):
         pares.setdefault(a, b)
         pares[b] = a
     unidades = sorted({p["um"] for p in partidas})
+    grupos = list(dict.fromkeys(p["agrupador"] for p in partidas if p.get("agrupador")))
     paginas = list(dict.fromkeys(_pagina(p) for p in partidas if _pagina(p)))
-    filas = "".join(_fila(i, p, i in diferencias, pares.get(i)) for i, p in enumerate(partidas, 1))
+    erp = control.get("erp", {})
+    filtro_erp = f'<option value="erp">Diferencias en ERP ({len(erp)})</option>' if erp else ""
+    cambios = sum(bool(p.get("um_origen")) for p in partidas)
+    filtro_um = f'<option value="cambio">Cambio de M a M2 ({cambios})</option>' if cambios else ""
+    filas = "".join(_fila(i, p, i in diferencias, pares.get(i),erp) for i, p in enumerate(partidas, 1))
     return f"""
     <section id="partidas" class="panel">
-      <div class="linea"><h2>Partidas</h2><span class="nota">Precios y parciales en soles</span></div>
+      <div class="linea"><h2>Partidas</h2><span class="nota">{len(grupos)} agrupadores · Precios y parciales en soles</span></div>
       <form class="controles" role="search">
         <input id="texto" type="search" aria-label="Buscar en las partidas" placeholder="Buscar ítem, código o descripción">
         <select id="ver" aria-label="Filtrar por revisión">
           <option value="">Todas las partidas</option>
-          <option value="dif">Con diferencias ({len(diferencias)})</option>
+          {filtro_um}
+          <option value="dif">Diferencias de cálculo ({len(diferencias)})</option>
+          {filtro_erp}
           <option value="par">Repetidas ({len(pares)})</option>
         </select>
         {_selector("pag", "Todas las páginas", paginas, "Pág. ")}
         {_selector("um", "Todas las UM", unidades)}
+        {_selector("grupo", "Todos los agrupadores", grupos)}
         <button type="reset">Limpiar filtros</button>
       </form>
       <div id="seleccion" class="linea" aria-live="polite">
@@ -183,10 +227,12 @@ function filtrar() {
   const modo = porId("ver").value;
   const pag = porId("pag")?.value;
   const um = porId("um")?.value;
+  const grupo = porId("grupo")?.value;
   let suma = 0n, visibles = 0;
   for (const {fila, datos, contenido, importe} of registros) {
     const ver = (!modo || datos[modo] === "1") && (!pag || pag === datos.pag)
-      && (!um || um === datos.um) && palabras.every(p => contenido.includes(p));
+      && (!um || um === datos.um) && (!grupo || grupo === datos.grupo)
+      && palabras.every(p => contenido.includes(p));
     if (fila.hidden === ver) fila.hidden = !ver;
     if (ver) { suma += importe; visibles++; }
   }
@@ -232,6 +278,7 @@ def guardar_informe(doc, control, destino: Path):
     {_importes(cab, doc['totales'], control)}
     {_datos(cab, control['avisos'])}
   </div>
+  {_referencia(control.get('cotejo'))}
   {_partidas(doc['partidas'], control)}
   <footer>Informe local de revisión. No acredita el registro ni la emisión en el ERP.</footer>
 </main>
@@ -247,6 +294,14 @@ _CSS = """
   color:var(--ink); background:#f2f6f8; font:15px/1.45 "Segoe UI",Arial,sans-serif;
   font-variant-numeric:tabular-nums; color-scheme:light }
 * { box-sizing:border-box }
+#grupo { max-width:100%; flex:1 1 340px }
+#ficha { margin-top:18px }
+#ficha p { margin:7px 0 }
+#ficha summary { cursor:pointer; font-weight:600; color:var(--teal) }
+.comparacion { max-height:60vh; overflow:auto }
+.comparacion td,.comparacion th { text-align:left; vertical-align:top; padding:10px; border-bottom:1px solid var(--line) }
+.comparacion td:nth-child(even) { min-width:230px; width:38%; white-space:normal }
+.comparacion small { display:block; margin-top:5px; color:var(--muted) }
 [hidden] { display:none!important }
 body,h1,h2,p,dl,dd { margin:0 }
 header { color:white; background:#122f45 }
@@ -293,7 +348,7 @@ dl { display:grid; grid-template-columns:minmax(95px,31%) 1fr; row-gap:8px; colu
 dd,.descripcion { white-space:pre-wrap; overflow-wrap:anywhere }
 .avisos { border-radius:7px; padding:10px 13px; font-size:14px; background:#fff5e4; color:#733b0d }
 summary { cursor:pointer; font-weight:650 }
-ul { margin:8px 0 0; padding-left:19px; max-height:176px; overflow:auto; overflow-wrap:anywhere }
+ul { margin:8px 0 0; padding-left:19px; overflow-wrap:anywhere }
 li+li { margin-top:5px }
 #partidas { margin-top:18px }
 .controles { flex-wrap:wrap; gap:8px; margin:17px 0 10px }

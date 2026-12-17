@@ -53,6 +53,14 @@ datos => {
   if(tabla.rows.length!==1 || nuevo.Detalles.length) throw Error("Cambió la forma de agregar partidas.");
   const plantilla=tabla.rows[0];
   plantilla.remove();
+  // El ancho del navegador decide los cortes visuales, no se insertan retornos.
+  const estilos = document.createElement("style");
+  estilos.textContent = "#tblDetalle textarea.descripcion{display:block;box-sizing:border-box;"+
+    "width:100%;min-width:245px;min-height:39px;max-height:none;line-height:1.45;"+
+    "padding:7px 9px;white-space:pre-wrap;word-break:normal;overflow-wrap:anywhere;"+
+    "text-align:left;resize:none;field-sizing:content;height:auto;overflow-y:hidden;}";
+  document.head.append(estilos);
+  plantilla.querySelector("textarea.descripcion").rows=1;
   const lote=document.createDocumentFragment();
   filas.forEach((f,i)=>{
     const fila=plantilla.cloneNode(true);
@@ -62,7 +70,42 @@ datos => {
       codigo:f.codigo,agrupador:f.agrupador,descripcion:f.descripcion,
       cantidad:f.cantidad,unidadmedida:f.um
     })) fila.querySelector("."+campo).value=valor||"";
+    // El campo nativo es estrecho. Mostrar el texto completo sin cambiar el modelo.
+    const agrupador=fila.querySelector("input.agrupador");
+    const rotulo=document.createElement("div");
+    rotulo.style.cssText="font:600 12px/1.35 Arial;color:#17456c;white-space:normal;overflow-wrap:anywhere;margin:4px 0";
+    rotulo.textContent=agrupador.value;
+    agrupador.title=agrupador.value;
+    if(agrupador.value) {
+      agrupador.hidden=true;
+      agrupador.style.display="none";
+      rotulo.tabIndex=0;
+      rotulo.setAttribute("role","button");
+      rotulo.title="Ver o ajustar el agrupador temporal";
+      rotulo.style.cursor="text";
+      const editar=()=>{
+        rotulo.hidden=true;
+        agrupador.hidden=false;
+        agrupador.style.display="";
+        agrupador.focus();
+      };
+      rotulo.addEventListener("click",editar);
+      rotulo.addEventListener("keydown",e=>{if(e.key==="Enter" || e.key===" "){e.preventDefault(); editar();}});
+      agrupador.addEventListener("blur",()=>{
+        if(!agrupador.value) return;
+        rotulo.hidden=false;
+        agrupador.hidden=true;
+        agrupador.style.display="none";
+      });
+    }
+    agrupador.addEventListener("input",()=>{ rotulo.textContent=agrupador.title=agrupador.value; });
+    agrupador.before(rotulo);
     fila.title="Ítem "+f.item+" · "+(f.origen||"Excel / informe");
+    if(f.um_origen) {
+      const um=fila.querySelector("input.unidadmedida");
+      um.title="Unidad original "+f.um_origen+" · Revisar metrado";
+      um.style.backgroundColor="#d3f4ed";
+    }
     if(f.revisar) {
       fila.style.backgroundColor="#fff0ce";
       fila.title+=" · Parcial del archivo "+f.subtotal;
@@ -70,25 +113,67 @@ datos => {
     lote.append(fila);
     nuevo.Detalles.push({
       id:fila.id,cargos:[],materiales:[],equipos:[],transportes:[],viaticos:[],seguros:[],
-      proveedores:[],otros:[{item:1,descripcion:"Precio unitario "+f.item,precio:f.precio}]
+      proveedores:[],otros:[{item:1,descripcion:f.descripcion.replace(/\s+/g," ").trim(),precio:f.precio}]
     });
   });
   tabla.append(lote);
+  const cajas = Array.from(tabla.querySelectorAll("textarea.descripcion"));
+  function ajustarAltura(lista) {
+    for (const el of lista) el.style.height="auto";
+    const alturas = lista.map(el => el.scrollHeight + el.offsetHeight - el.clientHeight);
+    lista.forEach((el, i) => { el.style.height=(alturas[i]+1)+"px"; });
+  }
+  if (!CSS.supports("field-sizing", "content")) {
+    ajustarAltura(cajas);
+    tabla.addEventListener("input",e=>{
+      if(e.target.matches("textarea.descripcion")) ajustarAltura([e.target]);
+    });
+    let previo=0;
+    const ajuste=new ResizeObserver(([entrada])=>{
+      if(entrada.contentRect.width!==previo) {
+        previo=entrada.contentRect.width;
+        requestAnimationFrame(()=>ajustarAltura(cajas));
+      }
+    });
+    ajuste.observe(cajas[0]);
+  }
+  // Al seleccionar, el ERP interpola la descripción de «Otros» en un atributo
+  // HTML. Escaparla solo mientras crea el control evita cortar pulgadas o "&".
+  // El modelo real y el valor del control conservan todos los signos.
+  $(tabla).find("span.seleccionar").on("click",function() {
+    const id=this.closest("tr").id;
+    const detalle=nuevo.Detalles.find(d=>d.id===id);
+    if(!detalle) return;
+    const original=detalle.otros;
+    const protegido=original.map(o=>({...o, descripcion:String(o.descripcion)
+      .replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;").replace(/>/g,"&gt;")}));
+    detalle.otros=protegido;
+    const restaurar=()=>{ if(detalle.otros===protegido) detalle.otros=original; };
+    $(tabla).one("click",restaurar);
+    setTimeout(restaurar,0);
+  });
   nuevo.ActualizarDetalle();
   const modelo=nuevo.ObtenerModelo();
   if (modelo.detalles.length!==filas.length || modelo.otros.length!==filas.length ||
       (cliente && String(cliente.id)!==String(modelo.clienteId)) ||
       (area && String(area.id)!==String(modelo.areaId)))
     throw Error("El ERP armó un modelo diferente del esperado.");
-  let distintos=0;
+  const parciales={};
   filas.forEach((f,i)=>{
     const d=modelo.detalles[i],o=modelo.otros[i];
     if (o.orden!==i || d.orden!==i || d.codigo!==f.codigo || d.agrupador!==f.agrupador ||
         d.descripcion!==f.descripcion.replace(/\r\n?/g,"\n") || d.unidadMedida!==f.um ||
-        d.cantidad!==f.cantidad || o.precio!==f.precio || Number(tabla.rows[i].cells[7].innerText)!==Number(Number(f.precio).toFixed(2)))
+        d.cantidad!==f.cantidad || o.precio!==f.precio || o.descripcion!==f.descripcion.replace(/\s+/g," ").trim() ||
+        Number(tabla.rows[i].cells[7].innerText)!==Number(Number(f.precio).toFixed(2)))
       throw Error("No se pudo verificar la partida "+(i+1));
-    if(Number(tabla.rows[i].cells[9].innerText)!==Number(f.subtotal)) distintos++;
+    const importe=tabla.rows[i].cells[9].innerText;
+    if(Number(importe)!==Number(f.subtotal)) {
+      parciales[i+1]=importe;
+      tabla.rows[i].style.backgroundColor="#ffe6c0";
+    }
   });
+  const distintos=Object.keys(parciales).length;
+  if(distintos) avisos.push(distintos+" parciales visibles en la pantalla del ERP difieren del archivo. Incluyen redondeos del navegador.");
   const total=buscar("TotalAfecto").innerText.trim();
   const base=buscar("SubTotal").innerText.trim();
   if (total!==esperado.total || base!==esperado.subtotal)
@@ -104,7 +189,19 @@ datos => {
   }
   document.body.append(aviso);
   document.body.style.paddingBottom="65px";
-  document.title="Revisión sin guardar | "+(cab.codigo||"Cotización");
-  return {filas:modelo.detalles.length,costos:modelo.otros.length,distintos,base,total,avisos,
+  const ajustadas=filas.filter(f=>f.um_origen==="M").length;
+  const unidades=modelo.detalles.map(d=>d.unidadMedida);
+  if(ajustadas && unidades.includes("M")) throw Error("Quedan filas con unidad M.");
+  document.title=(ajustadas ? "Revisión M2 | " : "Revisión de partidas | ")+(cab.codigo||"Cotización");
+  const recortadas=cajas.filter(c=>c.scrollHeight>c.clientHeight+1);
+  if(recortadas.length) ajustarAltura(recortadas);
+  if(cajas.some(c=>c.scrollHeight>c.clientHeight+1))
+    throw Error("Hay descripciones que no se muestran completas.");
+  return {filas:modelo.detalles.length,costos:modelo.otros.length,
+          ajustadas,unidades:Object.fromEntries([...new Set(unidades)].map(u=>[u,unidades.filter(t=>t===u).length])),
+          descripcionesCompletas:cajas.length,
+          agrupadores:new Set(modelo.detalles.map(d=>d.agrupador)).size,
+          vacios:modelo.detalles.filter(d=>!d.agrupador.trim()).length,
+          distintos,parciales,base,total,avisos,
           area:buscar("Area").value, cliente:buscar("Cliente").value,pago:buscar("CondicionPago").selectedIndex};
 }

@@ -1,5 +1,5 @@
 import unittest
-from cotiza.control import cambio, validar, leer
+from cotiza.control import cambio, validar, leer, usar_m2
 from cotiza.erp import autorizar, ORIGEN, NUEVO, coincidir
 from pathlib import Path
 
@@ -58,10 +58,32 @@ class Control(unittest.TestCase):
             self.skipTest("Documento de integración no incluido.")
         d=leer(p)
         self.assertEqual(len(d["partidas"]),417)
+        grupos={r["item"]:r["agrupador"] for r in d["partidas"]}
+        self.assertNotIn("",grupos.values())
+        self.assertEqual(len({r['agrupador'] for r in d['partidas']}),62)
+        self.assertEqual(grupos['2.01.01'],'ESTRUCTURAS')
+        self.assertEqual(grupos['2.02.01'],'OBRAS DE CONCRETO SIMPLE')
+        self.assertEqual(grupos['2.03.01.01'],'OBRAS DE CONCRETO ARMADO - VIGAS DE CONEXIÓN 40 X 80CM CON MS')
+        self.assertEqual(grupos['2.03.05.04'],'OBRAS DE CONCRETO ARMADO - ESCALERAS CON IP')
+        self.assertTrue(grupos['3.07.01.01'].endswith(' - OBRAS DE CONCRETO ARMADO - ZAPATAS 1 X 1 M'))
+        self.assertEqual(grupos['07.05.00'],grupos['07.05.01'])
+        self.assertEqual(grupos['07.07.00'],grupos['07.07.01'])
+        self.assertEqual(grupos['07.11.10'],'INSTALACIONES MECANICAS - OTROS')
+        self.assertNotEqual(grupos['06.13.01'],grupos['07.11.10'])
+        self.assertNotEqual(grupos['4.06.02.01'],grupos['04.09.02.01'])
         c=validar(d)
         self.assertEqual(c["parciales"],"3295845.59")
         self.assertEqual(c["calculado"]["subtotal"],"3295845.40")
         self.assertEqual(d["totales"]["subtotal"],"3313843.31")
         self.assertEqual(len(c["diferencias"]),23)
         self.assertEqual(c["calculado"]["total"],"4020931.39")
+        original=[dict(f) for f in d["partidas"]]
+        self.assertEqual(usar_m2(d),30)
+        self.assertEqual(usar_m2(d),0)
+        for antes,despues in zip(original,d["partidas"],strict=True):
+            if antes["um"]=="M":
+                antes.update(um="M2",um_origen="M")
+            self.assertEqual(antes,despues)
+        self.assertEqual(sum(f["um"]=="M2" for f in d["partidas"]),102)
+        self.assertEqual(validar(d)["calculado"],c["calculado"])
 

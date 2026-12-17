@@ -8,7 +8,7 @@ import time
 
 RAIZ = Path(__file__).resolve().parent
 sys.path.insert(0, str(RAIZ/".deps"))
-from cotiza.control import leer, validar, cambio
+from cotiza.control import leer, validar, cambio, usar_m2
 
 
 def archivos(entradas):
@@ -39,6 +39,8 @@ def procesar(op):
         try:
             print(f"Leyendo {ruta.name}…",flush=True)
             doc=leer(ruta,op.hoja)
+            if op.m_como_m2:
+                print(f"  Partidas ajustadas de M a M2: {usar_m2(doc)}.")
             cab=doc["cabecera"]
             if op.area and not cab.get("area"):
                 cab["area"]=op.area
@@ -72,6 +74,7 @@ def procesar(op):
 def mostrar_erp(op,lotes):
     from playwright.sync_api import sync_playwright
     from cotiza.erp import Sesion
+    from cotiza.informe import guardar_informe
     usuario=op.usuario or input("Usuario del ERP: ").strip()
     clave=getpass.getpass("Clave temporal del ERP: ")
     if not usuario or not clave:
@@ -85,9 +88,16 @@ def mostrar_erp(op,lotes):
             del clave
             for doc,control,salida in lotes:
                 try:
-                    datos=sesion.preparar(doc,op.servicio,op.area)
+                    datos=sesion.preparar(doc,op.servicio,op.area,cotejar=op.cotejar)
+                    control["cotejo"]=datos.pop("cotejo",None)
+                    if control["cotejo"]:
+                        cotejo=control["cotejo"]
+                        print(f"Referencia con {cotejo['cantidad']} filas. {cotejo['coinciden']} pares por cantidad y precio, {cotejo['grupos']} con igual agrupador.")
                     print("Catálogos verificados.",flush=True)
                     pestana,resultado=sesion.rellenar(datos)
+                    if op.comprobar:
+                        resultado["signosVerificados"]=sesion.verificar_signos(pestana,datos["filas"])
+                    control["erp"]=resultado.pop("parciales")
                     print("FORMULARIO VERIFICADO. Guardado bloqueado.",flush=True)
                     for k,v in resultado.items():
                         print(f"  {k} = {v}",flush=True)
@@ -118,17 +128,24 @@ def main():
     p=argparse.ArgumentParser(description="Cotejar PDF y Excel y precargar el ERP sin guardar.")
     p.add_argument("archivos",nargs="*",help="Archivos o carpetas. Por defecto la raíz del proyecto.")
     p.add_argument("--hoja",help="Hoja de Excel cuando varias contienen tablas.")
+    p.add_argument("--m-como-m2",action="store_true",help="Cambiar solo la UM exacta M a M2, sin modificar los metrados.")
     p.add_argument("--servicio",default="",help="Servicio del catálogo cuando falta en el archivo.")
     p.add_argument("--area",default="",help="Área cuando falta en el archivo.")
     p.add_argument("--tc",help="Tipo de cambio de referencia en soles por dólar.")
     p.add_argument("--decima",action="store_true",help="Redondear el TC hacia arriba a la décima.")
     p.add_argument("--usuario",help="Login del ERP. La clave siempre se solicita sin eco.")
     p.add_argument("--erp",action="store_true",help="Abrir una revisión temporal en el ERP.")
+    p.add_argument("--cotejar",action="store_true",help="Comparar al precargar con la ficha original del mismo código y RUC.")
     p.add_argument("--comprobar",action="store_true",help="Verificar la precarga y cerrar el navegador.")
     p.add_argument("--ver",action="store_true",help="Abrir el informe local al acabar.")
     p.add_argument("--interactivo",action="store_true",help="Elegir en consola si se desea precargar.")
     p.add_argument("--navegador",choices=["chrome","msedge"],default="chrome")
     op=p.parse_args()
+    if op.interactivo and not op.tc:
+        print("Deja en blanco para conservar la moneda de cada documento.")
+        op.tc=input("Tipo de cambio opcional para mostrar también dólares (ej. 3.60): ").strip()
+        if op.tc:
+            op.decima=input("¿Redondear hacia arriba a la décima? [s/N] ").strip().lower()=="s"
     if op.decima and not op.tc:
         p.error("--decima requiere --tc")
     lotes,fallos=procesar(op)
@@ -144,6 +161,8 @@ def main():
             if any(not f.get("codigo") for d,_,_ in lotes for f in d["partidas"]):
                 op.servicio=input("Servicio para partidas sin código: ").strip()
     if lotes and (op.erp or op.comprobar):
+        if op.interactivo and not op.cotejar and any(d['cabecera'].get('codigo') and d['cabecera'].get('ruc') for d,_,_ in lotes):
+            op.cotejar=input("¿Comparar con la ficha guardada del mismo código y RUC? [s/N] ").strip().lower()=="s"
         fallos+=mostrar_erp(op,lotes)
     return 1 if fallos else 0
 

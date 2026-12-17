@@ -2,6 +2,7 @@
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation, ROUND_CEILING
 from datetime import datetime
 from pathlib import Path
+from .descripciones import preparar_descripciones
 import re
 
 CENT = Decimal("0.01")
@@ -29,9 +30,25 @@ def leer(path,hoja=None):
     path=Path(path)
     if path.suffix.lower()==".pdf":
         from .pdf_erp import leer_pdf
-        return leer_pdf(path)
-    from .excel import leer_excel
-    return leer_excel(path,hoja)
+        doc = leer_pdf(path)
+    else:
+        from .excel import leer_excel
+        doc = leer_excel(path,hoja)
+    return preparar_descripciones(doc)
+
+
+def usar_m2(doc):
+    """Corrección explícita de la etiqueta M. No infiere áreas a partir de longitudes."""
+    modificadas = 0
+    for fila in doc["partidas"]:
+        if fila["um"] == "M":
+            fila["um_origen"] = fila["um"]
+            fila["um"] = "M2"
+            modificadas += 1
+    if modificadas:
+        doc["avisos"].append(f"UM cambiada de M a M2 en {modificadas} filas por indicación del usuario. "
+                             "Se conservan metrados y precios. Verificar que corresponda cobrar por superficie.")
+    return modificadas
 
 
 def validar(doc):

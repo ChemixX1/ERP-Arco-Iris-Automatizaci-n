@@ -115,6 +115,17 @@ class PruebasExcel(unittest.TestCase):
         self.assertIn("fórmulas", doc["avisos"][0])
         self.assertEqual(doc["partidas"][0]["subtotal"], "100")
 
+    def test_subgrupos_con_filas_en_blanco(self):
+        doc=_leer([
+            ["Item","Descripción","Unidad","Metrado","Precio"],
+            ["2.03.00","OBRAS DE CONCRETO ARMADO"],[],["2.03.01","VIGAS"],
+            ["2.03.01.01","Acero","KG",2,10],[],["2.03.05","ESCALERAS CON IP"],
+            ["2.03.05.01","Acero","KG",2,10],["03.00.00","ACERO"],
+            ["03.01.00","Trazo","M2",1,5],["03.02.00","Zapatas","M3",1,10]])
+        self.assertEqual([p['agrupador'] for p in doc['partidas']],[
+            "OBRAS DE CONCRETO ARMADO - VIGAS","OBRAS DE CONCRETO ARMADO - ESCALERAS CON IP",
+            "ACERO","ACERO"])
+
     def test_errores_en_fila(self):
         for columna, valor, mensaje in [
             (4, None, "cantidad"), (5, None, "um"), (6, None, "precio"),

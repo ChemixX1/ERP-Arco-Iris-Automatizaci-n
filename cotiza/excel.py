@@ -10,6 +10,7 @@ from pathlib import Path
 from zipfile import BadZipFile
 
 from openpyxl import load_workbook
+from .agrupadores import Agrupadores, ruta, subordinado
 
 
 def _clave(texto):
@@ -286,7 +287,8 @@ def _partida(fila, columnas, grupo, numero):
 
 def _leer(hoja, formulas, inicio, columnas):
     cabecera, partidas, totales, avisos = {}, [], {}, []
-    grupo, pendiente, cache = "", None, False
+    grupos, pendiente, cache = Agrupadores(), None, False
+    anterior_con_precio = None
     formulas.reset_dimensions()
     hoja.reset_dimensions()
     for n, (valores, origen) in enumerate(zip(hoja.iter_rows(), formulas.iter_rows(), strict=True), 1):
@@ -320,19 +322,32 @@ def _leer(hoja, formulas, inicio, columnas):
                 continue
             presentes = {k for k, i in columnas.items() if i in fila}
             if presentes & {"agrupador", "descripcion"} and presentes <= {"item", "agrupador", "descripcion"}:
-                if pendiente or {"agrupador", "descripcion"} <= presentes:
+                etiqueta = _texto(fila[columnas["item"]]) if "item" in presentes else ""
+                if {"agrupador", "descripcion"} <= presentes:
                     raise ValueError("hay un título de grupo ambiguo o una partida incompleta")
+                if pendiente and not subordinado(ruta(etiqueta),grupos.niveles[-1][0]):
+                    if not etiqueta or not grupos.niveles[-1][0]:
+                        raise ValueError("hay un título de grupo ambiguo o una partida incompleta")
+                    avisos.append(f"Fila {pendiente} sin partidas. Se conserva el orden de los títulos.")
                 campo = "agrupador" if "agrupador" in presentes else "descripcion"
-                grupo, pendiente = _texto(fila[columnas[campo]]), n
+                grupos.titulo(etiqueta,_texto(fila[columnas[campo]]))
+                pendiente = n
+                anterior_con_precio = None
                 continue
             if "subtotal" in totales:
                 avisos.append(f"Se omitió un subtotal intermedio antes de la fila {n}.")
                 del totales["subtotal"]
-            partida = _partida(fila, columnas, grupo, len(partidas) + 1)
+            partida = _partida(fila, columnas, "", len(partidas) + 1)
             partida["origen"] = f"{hoja.title}, fila {n}"
-            if pendiente and partida["agrupador"] != grupo:
+            explicito = partida["agrupador"]
+            if pendiente and explicito and explicito != grupos.nombre:
                 raise ValueError(f"el grupo de la fila {pendiente} no coincide con esta partida")
-            grupo, pendiente = partida["agrupador"], None
+            if anterior_con_precio and not explicito:
+                previo = anterior_con_precio
+                previo["agrupador"] = grupos.partida(previo["item"],previo["descripcion"],partida["item"])
+            partida["agrupador"] = grupos.partida(partida["item"],partida["descripcion"],explicito=explicito)
+            anterior_con_precio = None if explicito else partida
+            pendiente = None
             partidas.append(partida)
         except InvalidOperation as error:
             raise ValueError(f"{hoja.title}, fila {n}: cantidad o importe fuera de rango") from error

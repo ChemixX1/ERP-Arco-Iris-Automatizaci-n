@@ -112,11 +112,12 @@ class Sesion:
             return dict(id=r["Id"],nrodocumento=r["NroDocumento"],nombre=r["Nombre"],deudor=r.get("Deudor",False))
         return None
 
-    def preparar(self,doc,servicio="",area=""):
+    def preparar(self,doc,servicio="",area="",cotejar=False):
         cab=dict(doc["cabecera"])
         cab["area"]=cab.get("area") or area
         control=validar({**doc,"cabecera":cab})
         avisos=control["avisos"]
+        ficha=None
         cliente=self._cliente(cab)
         destino=self._area(cab.get("area"))
         if not cliente:
@@ -133,6 +134,16 @@ class Sesion:
                 "ClienteNroDocumento":"","ClienteNombre":"","TipoDocumento":""},"T1.fecharegistro")
             if any(r.get("Codigo")==cab["codigo"] for r in encontrados):
                 avisos.insert(0, f"Ya existe {cab['codigo']}. Esta vista temporal no modifica el original.")
+                if cotejar:
+                    from .cotejo import leer_ficha
+                    ref=coincidir(encontrados,"Codigo",cab["codigo"])
+                    if not ref or not str(ref["Id"]).isdigit() or not cab.get("ruc"):
+                        raise ValueError("Para cotejar se requiere un código único y RUC del archivo.")
+                    # Solo HTML de lectura del mismo código localizado en el listado.
+                    r=self.api.get(ORIGEN+MODULO+"/Editar/"+str(ref["Id"]),max_redirects=0,timeout=20000)
+                    if r.status!=200:
+                        raise ValueError(f"No se pudo consultar la ficha (HTTP {r.status}).")
+                    ficha=leer_ficha(r.text(),cab["codigo"],cab["ruc"])
         if cab.get("cotizacion"):
             cab["observacion"]=(cab.get("observacion","")+"\nCotización "+cab["cotizacion"]).strip()
         if cab.get("pago") and "negociable" in cab["pago"].lower():
@@ -158,8 +169,13 @@ class Sesion:
             filas.append(f)
         if sin_unidad:
             avisos.append("Unidades conservadas del documento sin coincidencia exacta en el catálogo: "+", ".join(sorted(sin_unidad)))
-        return dict(cab=cab,cliente=cliente,area=destino,filas=filas,
-                    avisos=avisos,esperado=control["calculado"])
+        datos=dict(cab=cab,cliente=cliente,area=destino,filas=filas,
+                   avisos=avisos,esperado=control["calculado"])
+        if ficha:
+            from .cotejo import comparar
+            datos["cotejo"]=comparar({"partidas":filas},*ficha)
+            avisos.append(f"Ficha de referencia con {len(ficha[1])} partidas y {ficha[0]['CostoIndirecto']} % de gastos generales. Revisar el cotejo en el informe.")
+        return datos
 
     def rellenar(self, datos):
         pagina=self.contexto.new_page()
@@ -174,4 +190,22 @@ class Sesion:
         except Exception:
             pagina.close()
             raise
+
+    @staticmethod
+    def verificar_signos(pagina, filas):
+        """Solo para la prueba sin ventana. Seleccionar no envía el detalle al servidor."""
+        casos=[(i," ".join(f["descripcion"].split())) for i,f in enumerate(filas)
+               if any(c in f["descripcion"] for c in ('"', "'", "&", "°", "Ø"))]
+        return pagina.evaluate("""casos => {
+          const filas=document.querySelectorAll('#tblDetalle tbody tr');
+          for(const [i,esperado] of casos){
+            const fila=filas[i];
+            fila.querySelector('span.seleccionar').click();
+            const campo=document.querySelector('#tblOtro tbody input.descripcion');
+            const detalle=nuevo.Detalles.find(d=>d.id===fila.id);
+            if (!campo || campo.value!==esperado || detalle.otros[0].descripcion!==esperado)
+              throw Error('Texto incompleto en Otros, fila '+(i+1));
+          }
+          return casos.length;
+        }""",casos)
 
