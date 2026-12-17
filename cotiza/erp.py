@@ -1,0 +1,177 @@
+"""Integración exclusiva con el formulario en blanco. Nunca emite ni actualiza."""
+from pathlib import Path
+import json
+import re
+import unicodedata
+from urllib.parse import urlsplit
+from .control import validar
+
+ORIGEN = "http://192.168.1.253"
+MODULO = "/Venta/CotizacionServicio"
+NUEVO = MODULO+"/Nuevo"
+LOGIN = "/Account/Login"
+
+
+def autorizar(metodo, url):
+    """Permite cargar la vista y sus recursos, sin aceptar escrituras del navegador."""
+    partes = urlsplit(url)
+    if metodo != "GET" or partes.scheme+"://"+partes.netloc!=ORIGEN:
+        return False
+    return partes.path in (NUEVO,LOGIN,"/favicon.ico") or partes.path.startswith("/Assets/")
+
+
+def normal(s):
+    return " ".join(unicodedata.normalize("NFKD",str(s)).encode("ascii","ignore").decode().upper().split())
+
+
+def coincidir(lista,campo,valor):
+    coincidencias = [r for r in lista if normal(r.get(campo,''))==normal(valor)]
+    return coincidencias[0] if len(coincidencias)==1 else None
+
+
+class Sesion:
+    def __init__(self, navegador, usuario, clave):
+        self.contexto = navegador.new_context(service_workers="block", accept_downloads=False,
+                                               no_viewport=True, locale="es-PE")
+        self.contexto.route("**/*", self._filtro)
+        self.api = self.contexto.request
+        pagina = self._consulta(LOGIN)
+        if 'name="Clave"' not in pagina or 'name="Nombre"' not in pagina:
+            raise ValueError("Cambió la pantalla de acceso al ERP.")
+        # Única solicitud POST del programa. Las credenciales no se escriben en disco.
+        r = self.api.post(ORIGEN+LOGIN,form={"Nombre":usuario,"Clave":clave},
+                          max_redirects=0, timeout=15000)
+        if r.status!=302 or r.headers.get("location") not in ("/",ORIGEN+"/"):
+            raise ValueError("El ERP rechazó el inicio de sesión o cambió su respuesta.")
+        self.catalogos={}
+        self.areas=[]
+
+    @staticmethod
+    def _filtro(route):
+        req = route.request
+        if autorizar(req.method,req.url):
+            route.continue_()
+        else:
+            route.abort()
+
+    def _consulta(self, ruta, parametros=None):
+        if ruta not in {LOGIN,"/General/Area/SelectOne","/General/Dato/ListarPorPagina",
+                        "/General/SocioNegocio/ListarPorPagina", MODULO+"/ListarPorPagina"}:
+            raise ValueError("Ruta no permitida.")
+        r=self.api.get(ORIGEN+ruta,params=parametros or {},timeout=20000,max_redirects=0)
+        if r.status!=200:
+            raise ValueError(f"El ERP no respondió a la consulta {ruta} (HTTP {r.status}).")
+        return r.text()
+
+    def _listar(self, ruta, filtros, orden, completo=False):
+        lista=[]
+        for pagina in range(1,51):
+            texto=self._consulta(ruta,dict(pageIndex=pagina,pageSize=25,orderBy=orden,
+                                           sort="asc",**{"filter."+k:v for k,v in filtros.items()}))
+            try:
+                datos=json.loads(texto)
+                filas=datos["lista"] or []
+                lista.extend(filas)
+                if not completo or len(lista)>=int(datos["totalRows"]) or not filas:
+                    return lista
+            except (ValueError,KeyError,TypeError) as exc:
+                raise ValueError(f"No se reconoció la lista del ERP en {ruta}.") from exc
+        raise ValueError("No se pudo verificar todo el catálogo.")
+
+    def _datos(self,padre):
+        if padre not in self.catalogos:
+            self.catalogos[padre]=self._listar("/General/Dato/ListarPorPagina",
+                 {"PadreId":padre,"Estado":1,"Codigo":"","Nombre":""},"Codigo",True)
+        return self.catalogos[padre]
+
+    def _area(self,nombre):
+        if not nombre:
+            return None
+        if not self.areas:
+            texto=self._consulta("/General/Area/SelectOne")
+            patron=re.search(r"\blet\s+data\s*=\s*",texto)
+            if not patron:
+                raise ValueError("El ERP cambió la selección de áreas.")
+            raiz,_=json.JSONDecoder().raw_decode(texto[patron.end():])
+            def agregar(nodo):
+                if str(nodo.get("id","0")).isdigit() and int(nodo["id"])>0:
+                    self.areas.append(dict(nombre=nodo["text"],id=nodo["id"]))
+                for hijo in nodo.get("children") or []:
+                    agregar(hijo)
+            agregar(raiz)
+        return coincidir(self.areas,"nombre",nombre)
+
+    def _cliente(self,cab):
+        if not (cab.get("ruc") or cab.get("cliente")):
+            return None
+        ruc=cab.get("ruc") or ""
+        clientes=self._listar("/General/SocioNegocio/ListarPorPagina",
+           {"NroDocumento":ruc,"Nombre":"" if ruc else cab["cliente"],"Tipos[0]":1,"Tipos[1]":3},"Nombre")
+        r=coincidir(clientes,"NroDocumento" if ruc else "Nombre",ruc or cab["cliente"])
+        if r:
+            return dict(id=r["Id"],nrodocumento=r["NroDocumento"],nombre=r["Nombre"],deudor=r.get("Deudor",False))
+        return None
+
+    def preparar(self,doc,servicio="",area=""):
+        cab=dict(doc["cabecera"])
+        cab["area"]=cab.get("area") or area
+        control=validar({**doc,"cabecera":cab})
+        avisos=control["avisos"]
+        cliente=self._cliente(cab)
+        destino=self._area(cab.get("area"))
+        if not cliente:
+            raise ValueError("Cliente sin coincidencia única en el ERP. Revise el RUC.")
+        if not destino:
+            raise ValueError("Indique el área exacta del catálogo mediante --area.")
+        if normal(cliente["nombre"])!=normal(cab.get("cliente","")):
+            avisos.append("El nombre del cliente difiere del documento. Se tomó el RUC exacto del catálogo.")
+        if cliente.get("deudor"):
+            avisos.append("El ERP marca al cliente como deudor.")
+        if cab.get("codigo"):
+            encontrados=self._listar(MODULO+"/ListarPorPagina",{"Codigo":cab["codigo"],
+                "Estado":"","FechaRegistroDesde":"","FechaRegistroHasta":"","Descripcion":"",
+                "ClienteNroDocumento":"","ClienteNombre":"","TipoDocumento":""},"T1.fecharegistro")
+            if any(r.get("Codigo")==cab["codigo"] for r in encontrados):
+                avisos.insert(0, f"Ya existe {cab['codigo']}. Esta vista temporal no modifica el original.")
+        if cab.get("cotizacion"):
+            cab["observacion"]=(cab.get("observacion","")+"\nCotización "+cab["cotizacion"]).strip()
+        if cab.get("pago") and "negociable" in cab["pago"].lower():
+            cab["observacion"]+="\n"+cab["pago"]
+        servicios=self._datos(6)
+        unidades=self._datos(7)
+        filas=[]
+        revisar=set(control["diferencias"])
+        sin_unidad=set()
+        for i,orig in enumerate(doc["partidas"],1):
+            f=dict(orig)
+            codigo=f.get("codigo") or servicio
+            dato=coincidir(servicios,"Nombre",codigo) or coincidir(servicios,"Codigo",codigo)
+            if not dato:
+                raise ValueError(f"Fila {i}. Indique el servicio exacto del catálogo. Recibido {codigo!r}.")
+            f["codigo"]=dato["Nombre"]
+            um=coincidir(unidades,"Codigo",f["um"])
+            if not um:
+                sin_unidad.add(f["um"])
+            else:
+                f["um"]=um["Codigo"]
+            f["revisar"]=i in revisar or not um
+            filas.append(f)
+        if sin_unidad:
+            avisos.append("Unidades conservadas del documento sin coincidencia exacta en el catálogo: "+", ".join(sorted(sin_unidad)))
+        return dict(cab=cab,cliente=cliente,area=destino,filas=filas,
+                    avisos=avisos,esperado=control["calculado"])
+
+    def rellenar(self, datos):
+        pagina=self.contexto.new_page()
+        try:
+            pagina.goto(ORIGEN+NUEVO,wait_until="load",timeout=45000)
+            if pagina.url!=ORIGEN+NUEVO:
+                raise ValueError("El ERP no abrió una cotización nueva.")
+            pagina.wait_for_function("() => !!window.nuevo && !!window.jQuery && jQuery.isReady",timeout=10000)
+            fuente=Path(__file__).with_name("formulario.js").read_text(encoding="utf-8")
+            resultado=pagina.evaluate(fuente,datos)
+            return pagina,resultado
+        except Exception:
+            pagina.close()
+            raise
+

@@ -1,0 +1,16 @@
+.deps/
+.ocr-deps/
+.venv/
+__pycache__/
+*.pyc
+tmp/
+Revision/
+*.pdf
+*.xlsx
+*.xlsm
+*.json
+*.log
+*.csv
+*.env
+*.png
+*.jpg
