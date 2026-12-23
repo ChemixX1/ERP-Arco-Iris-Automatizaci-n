@@ -12,6 +12,7 @@ from cotiza.resumen import leer_resumen
 RAIZ = Path(__file__).resolve().parents[1]
 REPORTE = Path.home() / "Downloads" / "CS-001-005795.pdf"
 PROPUESTA = next(RAIZ.glob("CS-001-005631*.pdf"), None)
+COMERCIAL = Path.home() / "Downloads" / "COT 0242-2026 - CS-001-005886 - SERVICIO DE CAMBIO DE TECHO BOMBAS COP - KALLPA Rev1.pdf"
 
 
 def pagina(*filas):
@@ -104,6 +105,32 @@ class TestPdf(unittest.TestCase):
         self.assertEqual((cabecera["validez"], cabecera["entrega"]), ("60", "180"))
         self.assertIn("CONELSUR", cabecera["cliente"])
         self.assertEqual((cabecera["moneda"], cabecera["gastos"]), ("SOLES", "12"))
+
+    @unittest.skipUnless(COMERCIAL.exists(), "No se encontró la cotización comercial de ejemplo en Descargas.")
+    def test_comercial_con_tabla_de_texto(self):
+        datos = leer_pdf(COMERCIAL)
+        cabecera = datos["cabecera"]
+        self.assertEqual(cabecera["codigo"], "CS-001-005886")
+        self.assertEqual(cabecera["cotizacion"], "0242-2026")
+        self.assertEqual(cabecera["cliente"], "KALLPA GENERACION S.A.")
+        self.assertEqual(cabecera["ruc"], "20538810682")
+        self.assertEqual((cabecera["gastos"], cabecera["utilidad"], cabecera["entrega"]), ("8", "9", "05"))
+        self.assertEqual((cabecera["moneda"], cabecera["moneda_origen"]), ("DOLARES_AMERICANOS", "USD"))
+        self.assertEqual(datos["totales"]["subtotal"], "9178.80")
+        self.assertEqual(datos["totales"]["total"], "10739.19")
+        filas = datos["partidas"]
+        self.assertEqual(len(filas), 20)
+        self.assertEqual(filas[0]["item"], "1.01")
+        self.assertEqual(filas[2]["descripcion"], "PROTECCIÓN DE BOMBAS COP OPERATIVAS MEDIANTE MANTAS IGNÍFUGAS\nY BIOMBOS")
+        self.assertEqual(filas[-1]["item"], "6.02")
+        self.assertEqual({fila["agrupador"] for fila in filas}, {
+            "TRABAJOS PRELIMINARES",
+            "DESMONTAJE DE TECHO Y ESTRUCTURA EXISTENTE",
+            "FABRICACIÓN DE ESTRUCTURA METÁLICA NUEVA",
+            "SUMINISTRO DE COBERTURA Y DRENAJE",
+            "SUMINISTRO DE COBERTURA METÁLICA TR4 Y ACCESORIOS",
+            "SUPERVISIÓN",
+        })
 
 
 @unittest.skipUnless(sys.platform == "win32", "La plantilla requiere las fuentes de Windows.")

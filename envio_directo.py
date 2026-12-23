@@ -5,7 +5,8 @@ import sys
 from uuid import NAMESPACE_OID, uuid5
 from decimal import Decimal, InvalidOperation
 
-sys.path.insert(0, str(Path(__file__).resolve().parent/".deps"))
+ROOT = Path(__file__).resolve().parent
+sys.path[:0] = [str(ROOT), str(ROOT / ".deps")]
 from cotiza.control import leer, cambio, criterio_fecha
 from cotiza.conciliar import partidas_erp
 from cotiza.excel import FechaDocumental, HojaPendiente

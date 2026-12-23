@@ -35,7 +35,7 @@ def _cabecera_comercial(portada, cierre):
         "observacion": _buscar(portada, r"^OBSERVACIONES *: *(.*)$"),
         "pago": _buscar(cierre, r"Forma de Pago *: *([\s\S]*?)(?=\n\d+\.|\nValidez)"),
         "validez": _buscar(cierre, r"Validez de (?:la )?oferta *: *(\d+)\s+d[ií]as"),
-        "entrega": _buscar(cierre, r"Duraci[oó]n de la obra *: *(\d+)\s+d[ií]as"),
+        "entrega": _buscar(cierre, r"(?:Duraci[oó]n de la obra|Tiempo de ejecuci[oó]n) *: *(\d+)\s+d[ií]as"),
         "moneda": _buscar(portada, r"^Tipo Moneda *: *(.*)$"),
         "gastos": "", "utilidad": "", "descuento": "",
     }
@@ -140,6 +140,93 @@ def _leer_reporte(paginas, portada):
     return {"cabecera": cabecera, "partidas": partidas, "totales": totales, "avisos": avisos}
 
 
+def _celdas_visibles(fila):
+    return [" ".join(str(texto).split()) for texto in fila if texto and str(texto).strip()]
+
+
+def _importe_celda(valor):
+    limpio = re.sub(r"(?:US\$|S/\.?|USD|PEN)\s*", "", valor, flags=re.I).strip()
+    return _numero(limpio) if re.fullmatch(r"(?:\d+|\d{1,3}(?:,\d{3})+)\.\d+", limpio) else ""
+
+
+def _dolares(texto):
+    return bool(re.search(r"US\$|\bUSD\b|D[ÓO]LARES(?:\s+AMERICANOS)?", texto, re.I))
+
+
+def _resumen_comercial(paginas, cabecera):
+    texto = "\n".join((pagina.extract_text() or "") for pagina in paginas)
+    hallado = {}
+    for pagina in paginas:
+        for tabla in pagina.extract_tables() or []:
+            for fila in tabla:
+                celdas = _celdas_visibles(fila)
+                if not celdas:
+                    continue
+                etiqueta = " ".join(celdas)
+                importe = next((_importe_celda(celda) for celda in reversed(celdas) if _importe_celda(celda)), "")
+                if re.search(r"COSTO DIRECTO", etiqueta, re.I) and importe:
+                    hallado.setdefault("subtotal", importe)
+                elif re.search(r"GASTOS GENERALES", etiqueta, re.I):
+                    tasa = _buscar(etiqueta, r"\(\s*([\d.]+)\s*%\s*\)")
+                    if tasa:
+                        cabecera["gastos"] = tasa
+                    if importe:
+                        hallado["gastos"] = importe
+                elif re.search(r"\bUTILIDAD\b", etiqueta, re.I):
+                    tasa = _buscar(etiqueta, r"\(\s*([\d.]+)\s*%\s*\)")
+                    if tasa:
+                        cabecera["utilidad"] = tasa
+                    if importe:
+                        hallado["utilidad"] = importe
+                elif re.search(r"\b(?:DSTO|DESCUENTO)\b", etiqueta, re.I) and importe:
+                    hallado["descuento"] = importe
+                elif re.search(r"VALOR DE LA OFERTA|PRECIO A TODO COSTO", etiqueta, re.I) and importe:
+                    hallado["total"] = importe
+    if "subtotal" not in hallado:
+        valor = _buscar(texto, r"COSTO DIRECTO\s+([\d,.]+)")
+        if valor:
+            hallado["subtotal"] = _numero(valor)
+    if "gastos" not in hallado:
+        tasa = _buscar(texto, r"GASTOS GENERALES\s*\(\s*([\d.]+)\s*%\s*\)")
+        valor = _buscar(texto, r"GASTOS GENERALES\s*\(\s*[\d.]+\s*%\s*\)\s*([\d,.]+)")
+        if tasa:
+            cabecera["gastos"] = tasa
+        if valor:
+            hallado["gastos"] = _numero(valor)
+    if "utilidad" not in hallado:
+        tasa = _buscar(texto, r"UTILIDAD\s*\(\s*([\d.]+)\s*%\s*\)")
+        valor = _buscar(texto, r"UTILIDAD\s*\(\s*[\d.]+\s*%\s*\)\s*([\d,.]+)")
+        if tasa:
+            cabecera["utilidad"] = tasa
+        if valor:
+            hallado["utilidad"] = _numero(valor)
+    if "total" not in hallado:
+        valor = _buscar(texto, r"Valor de la Oferta\s+(?:US\$|S/\.?)?\s*([\d,.]+)")
+        if valor:
+            hallado["total"] = _numero(valor)
+    hallado.setdefault("descuento", "0.00")
+    cabecera.setdefault("descuento", "0")
+    if _dolares(texto) or any(_dolares(" ".join(_celdas_visibles(fila)))
+                              for pagina in paginas for tabla in (pagina.extract_tables() or []) for fila in tabla):
+        cabecera["moneda"] = "DOLARES_AMERICANOS"
+        cabecera["moneda_origen"] = "USD"
+    elif not cabecera.get("moneda"):
+        cabecera["moneda"] = "SOLES"
+    faltan = [clave for clave in ("subtotal", "gastos", "utilidad", "total") if clave not in hallado]
+    if faltan:
+        raise ValueError("Falta el cuadro de importes de la cotización.")
+    return hallado
+
+
+def _leer_comercial_tablas(paginas, cabecera):
+    partidas = list(_partidas(paginas))
+    if not partidas:
+        return None
+    totales = _resumen_comercial(paginas, cabecera)
+    _verificar(partidas, totales, Decimal("0.01"))
+    return {"cabecera": cabecera, "partidas": partidas, "totales": totales, "avisos": []}
+
+
 def _leer_gloria(paginas, portada):
     patron = r"N[°º.]?\s*COTIZACI[OÓ]N\s*:\s*(CS-\d+-\d+)\b"
     codigo = _buscar(portada, patron)
@@ -199,6 +286,9 @@ def leer_pdf(ruta):
         cabecera = _cabecera_comercial(portada, pdf.pages[-1].extract_text())
         if not cabecera["cliente"] or not cabecera["descripcion"]:
             raise ValueError("Formato de PDF no reconocido. Revise la portada de la cotización.")
+        comercial = _leer_comercial_tablas(pdf.pages, cabecera)
+        if comercial:
+            return comercial
 
     from .imagenes import leer_tablas
 
