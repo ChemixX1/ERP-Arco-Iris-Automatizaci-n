@@ -7,6 +7,7 @@ from unittest.mock import patch
 from xml.sax.saxutils import escape
 from zipfile import ZipFile
 
+from cotiza.control import validar
 from cotiza.excel import leer_excel
 
 
@@ -67,12 +68,73 @@ def _ejemplo(*hojas):
     return archivo.getvalue()
 
 
-def _leer(*hojas, hoja=None):
+def _leer(*hojas, hoja=None, criterio_fecha=None):
     with patch.object(Path, "read_bytes", return_value=_ejemplo(*hojas)):
-        return leer_excel("prueba.xlsx", hoja=hoja)
+        return leer_excel("prueba.xlsx", hoja=hoja, criterio_fecha=criterio_fecha)
 
 
 class PruebasExcel(unittest.TestCase):
+    def test_documento_revision_y_fecha_de_presupuesto(self):
+        filas = [
+            [None, "ESTRUCTURA DE COSTOS DETALLADO", None, "Documento:", "COM-FR-002"],
+            [None, None, None, "Revision:", 0],
+            [None, None, None, "Fecha:", "15/08/2026"],
+            [None, "SISTEMA INTEGRADO DE GESTION", None, "Pagina:", "1 de 1"],
+            [], ["Cliente:", "Ejemplo"], ["Fecha:", "21/12/2026", None, "Revisión:", 0],
+            ["Obra:", "Montaje"], TABLA, BASE,
+        ]
+        for criterio in (None, "erp", "consultar"):
+            doc = _leer(filas, criterio_fecha=criterio)
+            self.assertEqual(doc["cabecera"]["fecha"], "21/12/2026")
+            self.assertEqual(doc["partidas"][0]["precio"], "50")
+
+    def test_completar_no_sustituye_la_fecha_del_erp(self):
+        filas = [["Fecha:", "20/12/2026"], ["Fecha de emisión:", "21/12/2026"], TABLA, BASE]
+        self.assertNotIn("fecha", _leer(filas, criterio_fecha="erp")["cabecera"])
+        for criterio in ("consultar", "confirmada"):
+            with self.assertRaisesRegex(ValueError, "dos valores distintos para fecha"):
+                _leer(filas, criterio_fecha=criterio)
+        with self.assertRaisesRegex(ValueError, "subtotal no coincide"):
+            _leer([*filas[:-1], BASE[:-1] + [200]], criterio_fecha="erp")
+
+    def test_membrete_incompleto_sin_conflicto_no_necesita_asistente(self):
+        for encabezado in (["Fecha: 21/12/2026"], ["Fecha:"]):
+            filas = [["Revisión: 1"], encabezado, ["Página: 1 de 1"],
+                     [None, "Fecha de emisión:", "21/12/2026"], TABLA, BASE]
+            for criterio in ("consultar", "erp"):
+                doc = _leer(filas, criterio_fecha=criterio)
+                self.assertEqual(doc["cabecera"]["fecha"], "21/12/2026")
+
+    def test_datos_comerciales_junto_al_control_documental(self):
+        cabecera = [
+            ["Cliente:", "Ejemplo", None, "Código:", "DOC-FOR-01"],
+            ["Código de cotización:", "CS-001-000001", None, "Versión:", 1],
+            ["Fecha:", "17/09/2026", None, "Fecha:", "15/08/2026"],
+            [None, None, None, "Página:", "1 de 1"],
+        ]
+        doc = _leer([*cabecera, TABLA, BASE])
+        self.assertEqual(doc["cabecera"], {
+            "cliente": "Ejemplo", "codigo": "CS-001-000001", "fecha": "17/09/2026",
+        })
+        with self.assertRaisesRegex(ValueError, "fila 5.*dos valores distintos para fecha"):
+            _leer([*cabecera, ["Fecha de cotización:", "03/10/2026"], TABLA, BASE])
+
+    def test_fecha_de_formato_no_sustituye_fecha_comercial(self):
+        doc = _leer([["Código: DOC-FOR-01"], ["Versión: 1"], ["Fecha: 15/08/2026"],
+                     ["Página: 1 de 1"], TABLA, BASE])
+        self.assertNotIn("fecha", doc["cabecera"])
+        self.assertNotIn("codigo", doc["cabecera"])
+
+    def test_subtotal_despues_de_recargos_se_coteja_con_el_total_sin_igv(self):
+        filas = [TABLA, BASE, ["Costo directo", 100], ["Gastos generales", "10%", 10],
+                 ["Utilidad", "10%", 10]]
+        doc = _leer([*filas, ["Subtotal", 120], ["Los montos no incluyen IGV"]])
+        self.assertEqual(doc["totales"]["subtotal"], "100")
+        self.assertEqual(doc["totales"]["total"], "120")
+        self.assertEqual(validar(doc)["desvios"], {})
+        incorrecto = _leer([*filas, ["Subtotal", 121]])
+        self.assertEqual(validar(incorrecto)["desvios"], {"total": "-1.00"})
+
     def test_lectura_y_resumen(self):
         doc = _leer([
             ["Cliente: Empresa de prueba", "RUC", 20111111111],

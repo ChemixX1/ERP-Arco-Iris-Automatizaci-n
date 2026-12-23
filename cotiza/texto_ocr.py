@@ -165,7 +165,7 @@ _UNIDADES = (
     "GLB MES EST M2 M3 KG UND ML UNID PTO. UNID. M PTO KIT PULG2 PULG3 "
     "H HORA HH HM CJ T KG. TON UN KM CM CM2 CM3 L NRO PZA UND. SERV HR "
     "HRS DIA PAR MT MTS U. LT JGO GBL MTL UNIDAD UNI GAL TM ML. PULG "
-    "PUNTO LTS LOTE SET VIAJE TUBO C/U DÍA UN. PZ"
+    "PUNTO LTS LOTE SET VIAJE TUBO C/U DÍA UN. PZ SC/D H.H. M² M³"
 ).split()
 _FUENTES = (("Arial Narrow", -14), ("Calibri", -15), ("Arial", -13),
             ("Segoe UI", -14), ("Calibri", -16), ("Arial Narrow", -15),

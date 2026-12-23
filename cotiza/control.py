@@ -26,14 +26,44 @@ def cambio(tasa, superior=False):
     return valor.quantize(Decimal("0.1"),rounding=ROUND_CEILING) if superior else valor
 
 
-def leer(path,hoja=None):
+def criterio_fecha(opciones):
+    if opciones.get("mode") == "completar":
+        return "erp"
+    return "confirmada" if opciones.get("documentDate") is True else "consultar"
+
+
+def leer(path, hoja=None, *, moneda_origen=None, tasa=None, criterio_fecha=None):
+    """Con una moneda explícita, confirmar la divisa antes de cotejar los importes originales."""
+    if moneda_origen not in (None, "USD", "PEN"):
+        raise ValueError("Selecciona Soles o Dólares como moneda del archivo.")
+    if moneda_origen == "USD":
+        if not tasa:
+            raise ValueError("Indica el tipo de cambio en soles por dólar.")
+        tasa = str(cambio(tasa))
+    elif moneda_origen == "PEN" and tasa:
+        raise ValueError("El tipo de cambio solo se aplica a precios en dólares.")
     path=Path(path)
     if path.suffix.lower()==".pdf":
         from .pdf_erp import leer_pdf
         doc = leer_pdf(path)
     else:
         from .excel import leer_excel
-        doc = leer_excel(path,hoja)
+        doc = leer_excel(path, hoja, usd=moneda_origen == "USD", criterio_fecha=criterio_fecha)
+    if moneda_origen:
+        from .excel import _MONEDAS
+        cab = doc["cabecera"]
+        declarada = str(cab.get("moneda") or "").strip().upper()
+        if declarada and declarada not in _MONEDAS:
+            raise ValueError("No se reconoce la moneda del archivo.")
+        declarada = _MONEDAS.get(declarada)
+        if moneda_origen == "USD":
+            if declarada == "SOLES":
+                raise ValueError("El archivo indica soles. Selecciona Soles o revisa el documento.")
+            cab.update(moneda="DOLARES_AMERICANOS", moneda_origen="USD", valor_cambio=tasa)
+        else:
+            if declarada == "DOLARES_AMERICANOS" or cab.get("moneda_origen") == "USD":
+                raise ValueError("El archivo indica dólares. Selecciona Dólares e ingresa el tipo de cambio.")
+            cab["moneda"] = "SOLES"
     return preparar_descripciones(doc)
 
 
@@ -72,7 +102,10 @@ def validar(doc):
         raise ValueError("Descuento superior a 100 %.")
     if cab.get("moneda") not in ("SOLES","DOLARES_AMERICANOS","",None):
         raise ValueError("Moneda no identificada.")
-    if cab.get("moneda")=="DOLARES_AMERICANOS":
+    if cab.get("moneda_origen")=="USD":
+        if cab.get("valor_cambio"):
+            cambio(cab["valor_cambio"])
+    elif cab.get("moneda")=="DOLARES_AMERICANOS":
         cambio(cab.get("valor_cambio",""))
         avisos.append("Se usa el importe en soles como base y solo se convierte el total a dólares.")
     base = impresos = Decimal(0)
@@ -92,7 +125,7 @@ def validar(doc):
             avisos.append(f"Revisar precio o cantidad en cero de la partida {i}.")
         base+=q*p
         impresos+=s
-        if redondear(q*p)!=s:
+        if redondear(q*p)!=redondear(s):
             diferencias.append(i)
         llave=tuple(str(f.get(k,"")).strip().upper() for k in ("agrupador","codigo","descripcion","um","cantidad","precio"))
         if llave in vistos:
@@ -119,7 +152,7 @@ def validar(doc):
     for k,v in calculo.items():
         fuente=doc["totales"].get(k)
         if fuente not in (None,''):
-            dif=redondear(v)-decimal(fuente)
+            dif=redondear(v)-redondear(decimal(fuente))
             if dif:
                 delta[k]=f"{dif:.2f}"
     if delta:

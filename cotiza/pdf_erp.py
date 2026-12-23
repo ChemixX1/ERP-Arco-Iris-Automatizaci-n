@@ -72,7 +72,7 @@ def _partidas(paginas):
                 partida_ids.add(item)
                 yield {
                     "item": item, "agrupador": agrupador, "codigo": "",
-                    "descripcion": descripcion, "um": um, "cantidad": _numero(cantidad),
+                    "descripcion": descripcion, "um": um.upper(), "cantidad": _numero(cantidad),
                     "precio": _numero(precio), "subtotal": _numero(subtotal),
                 }
 
@@ -92,7 +92,7 @@ def _resumen(texto, cabecera):
     return totales
 
 
-def _verificar(partidas, totales):
+def _verificar(partidas, totales, tolerancia=Decimal(0)):
     if not partidas:
         raise ValueError("No se encontraron partidas en el informe del ERP.")
     for fila in partidas:
@@ -100,10 +100,10 @@ def _verificar(partidas, totales):
         if parcial.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) != Decimal(fila["subtotal"]):
             raise ValueError(f"Cantidad y precio no cuadran en el ítem {fila['item']}.")
     base = sum(Decimal(fila["subtotal"]) for fila in partidas)
-    if base != Decimal(totales["subtotal"]):
+    if abs(base - Decimal(totales["subtotal"])) > tolerancia:
         raise ValueError(f"Las partidas suman {base} y el PDF indica {totales['subtotal']}.")
     oferta = base + Decimal(totales["gastos"]) + Decimal(totales["utilidad"])
-    if oferta - Decimal(totales["descuento"]) != Decimal(totales["total"]):
+    if abs(oferta - Decimal(totales["descuento"]) - Decimal(totales["total"])) > tolerancia:
         raise ValueError("Los importes del PDF no cuadran con la oferta.")
 
 
@@ -140,13 +140,60 @@ def _leer_reporte(paginas, portada):
     return {"cabecera": cabecera, "partidas": partidas, "totales": totales, "avisos": avisos}
 
 
+def _leer_gloria(paginas, portada):
+    patron = r"N[°º.]?\s*COTIZACI[OÓ]N\s*:\s*(CS-\d+-\d+)\b"
+    codigo = _buscar(portada, patron)
+    textos = [portada] + [p.extract_text() or "" for p in paginas[1:]]
+    if not codigo or any(c != codigo for t in textos for c in re.findall(patron, t, re.I)):
+        raise ValueError("El código del PDF de Gloria no coincide entre páginas.")
+    cierre = "\n".join(textos)
+    if re.search(r"\bUSD\b|US\$|\bD[ÓO]LARES\b", cierre, re.I):
+        raise ValueError("Verifica la moneda del PDF de Gloria.")
+    cierre = re.sub(r"S/\.?[ \t]*(?=\d)", "", cierre)
+    partidas = list(_partidas(paginas))
+    if not partidas:
+        raise ValueError("No se encontraron partidas en el PDF de Gloria.")
+    cab = dict(codigo=codigo, fecha=_fecha(portada), moneda="SOLES", tipo_documento="FACTURA",
+               cliente=_buscar(portada, r"^(LECHE GLORIA[^\n]*)"), descripcion=partidas[0]["agrupador"])
+    for clave, patron in (
+        ("solicitante", r"^JEFE/SUPERVISOR SOLICITANTE *: *(.*)$"),
+        ("pedido", r"^N[°º.]? DE SOLICITUD DE PEDIDO *: *(.*)$"),
+        ("oferta", r"^N[°º.]? DE PETICI[OÓ]N DE OFERTA *: *(.*)$"),
+        ("pago", r"^FORMA DE PAGO *: *(.*)$"),
+        ("validez", r"^VALIDEZ DE LA OFERTA *:.*?Calendarios *: *(\d+)"),
+        ("entrega", r"^TIEMPO ENTREGA *:.*?Calendarios *: *(\d+)"),
+    ):
+        valor = _buscar(cierre, patron)
+        if valor not in ("", "-", "0"):
+            cab[clave] = valor
+    # El RUC del membrete es el del proveedor. La cuenta del cliente se busca por su nombre.
+    totales = _resumen(cierre, cab)
+    _verificar(partidas, totales, Decimal("0.01"))
+    impuesto = re.search(r"^I\.?G\.?V\.? *\( *([\d.]+) *% *\) +([\d,.]+)$", cierre, re.I | re.M)
+    final = _buscar(cierre, r"Valor Total de la Oferta +([\d,.]+)$")
+    if impuesto or final:
+        if not impuesto or not final:
+            raise ValueError("El resumen de IGV del PDF está incompleto.")
+        cab["igv"] = impuesto[1]
+        totales.update(igv=_numero(impuesto[2]), total_con_igv=_numero(final))
+        if Decimal(totales["total"]) + Decimal(totales["igv"]) != Decimal(totales["total_con_igv"]):
+            raise ValueError("El IGV y el total del PDF no coinciden.")
+    return dict(cabecera=cab, partidas=partidas, totales=totales, avisos=[])
+
+
 def leer_pdf(ruta):
-    """Lee las dos familias de PDF conocidas. No escribe archivos ni accede al ERP."""
+    """Lee cotizaciones del ERP, de Gloria y propuestas comerciales."""
     ruta = Path(ruta)
     with pdfplumber.open(ruta) as pdf:
         if not pdf.pages:
             raise ValueError("PDF sin páginas.")
-        portada = pdf.pages[0].extract_text()
+        portada = pdf.pages[0].extract_text() or ""
+        if re.search(r"AIM[- ]COM[- ]FOR[- ]003\b|ESTRUCTURA\s+DE\s+COSTOS\s+DETALLAD[OA]\b", portada, re.I):
+            from .pdf_costos import leer_estructura
+            return leer_estructura(pdf, portada)
+        if re.search(r"^LECHE GLORIA\b", portada, re.I | re.M) and re.search(
+                r"N[°º.]?\s*COTIZACI[OÓ]N\s*:\s*CS-", portada, re.I):
+            return _leer_gloria(pdf.pages, portada)
         if re.search(r"N[uú]mero *: *CS-\d+-\d+\b", portada, re.I):
             return _leer_reporte(pdf.pages, portada)
         cabecera = _cabecera_comercial(portada, pdf.pages[-1].extract_text())

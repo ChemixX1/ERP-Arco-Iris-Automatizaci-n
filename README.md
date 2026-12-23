@@ -19,7 +19,16 @@ El sistema abre una sesión temporal separada. Solo el inicio de sesión permite
 - **PDF del ERP**. Informe de seis columnas con texto seleccionable, agrupadores y totales como el ejemplo de SIGMA. Se conservan las partidas repetidas.
 - **Propuesta comercial en imágenes**. Plantilla de CONELSUR con cuadros de seis columnas y resumen de seis renglones. Requiere las dimensiones, tipografías y separadores compatibles. Las cifras se reconocen mediante plantillas de dígitos y los textos mediante tipografías locales y OCR de Windows. Una captura reescalada o un PDF escaneado en papel puede necesitar otro lector. No se infieren precios a partir de totales.
 
-Cada precio directo se representa como un único concepto en **Otros**. No se reconstruyen presupuestos desglosados en jornales, materiales o equipos, ni recargos de tamaño o condición de pago. Los códigos de servicio se contrastan con el catálogo. Las unidades sin coincidencia se conservan y se señalan para revisión. No se cambian unidades por similitud.
+Cada precio directo se representa como un único concepto en **Otros**. No se reconstruyen presupuestos desglosados en jornales, materiales o equipos, ni recargos de tamaño o condición de pago. Los códigos de servicio se contrastan con el catálogo.
+
+## Unidades al crear o completar
+
+El programa consulta las unidades activas del ERP y muestra los cambios en **Ver cambios por partida** antes de enviar. El Excel original se conserva.
+
+- Para M se usa M2 cuando está disponible. Solo cambia la etiqueta. Comprueba que el metrado corresponda a una superficie. Si el ERP admite ambos códigos, puedes desactivar el cambio en las opciones de la cotización.
+- Las abreviaturas equivalentes usan el código del catálogo. Por ejemplo, si el catálogo contiene UNID y el archivo indica UND., se conserva la cantidad y se registra UNID.
+- HH, SC/D y las unidades sin equivalencia se registran como 1 global por partida. El precio global es el metrado por el precio unitario en soles, con sus decimales. Una partida que ya venía en GLB conserva su cantidad y precio.
+- La comparación al completar usa estas mismas unidades. Si una partida guardada contiene un código retirado, hay que revisar su reemplazo antes de enviar cambios. Un catálogo incompleto o la falta de la unidad global necesaria detienen la preparación.
 
 ## Agrupadores y ficha guardada
 
@@ -37,7 +46,7 @@ La altura de las descripciones se ajusta al contenido en la vista temporal. Con 
 
 ## Cómo interpretar diferencias
 
-La opción `--m-como-m2` permite corregir exclusivamente las filas con UM `M` a `M2` en el lote solicitado. No calcula superficies ni modifica cantidades o precios. Se conservan ML, M3 y las demás unidades. El informe permite filtrar «Cambio de M a M2» y la vista del ERP destaca esas unidades en verde. Sin esta opción se mantienen las unidades del documento.
+En el informe local sin conexión, la opción `--m-como-m2` cambia la etiqueta `M` por `M2` y habilita el filtro «Cambio de M a M2». Sin esta opción, el informe conserva las unidades del documento. La preparación del formulario del ERP aplica las reglas de su catálogo.
 
 - La suma de parciales utiliza las cifras impresas. El cálculo independiente suma cantidad por precio sin redondear entre partidas. Gastos y utilidad se aplican sobre ese costo. Después se resta el descuento. El IGV del informe se calcula por separado.
 - **Diferencias de cálculo** compara el parcial de origen con el producto decimal redondeado a dos posiciones. **Diferencias en ERP** aparece después de la conexión y compara con lo que muestra cada fila del navegador. Pueden existir diferencias de un céntimo por la aritmética de JavaScript.

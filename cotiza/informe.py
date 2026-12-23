@@ -56,7 +56,8 @@ def _importes(cab, origen, control):
     suma = control["parciales"]
     diferencia = _diferencia(suma, origen.get("subtotal"))
     cambio = ""
-    if cab.get("moneda") == "DOLARES_AMERICANOS" and cab.get("valor_cambio"):
+    moneda = "US$" if cab.get("moneda_origen") == "USD" else "S/"
+    if moneda == "S/" and cab.get("moneda") == "DOLARES_AMERICANOS" and cab.get("valor_cambio"):
         tasa = Decimal(cab["valor_cambio"])
         usd = redondear(Decimal(calculo["total"]) / tasa)
         cambio = f'<p>Total sin IGV a S/ {_numero(tasa)} por dólar: <b>US$ {_numero(usd)}</b></p>'
@@ -68,7 +69,7 @@ def _importes(cab, origen, control):
         <tbody>{''.join(lineas)}</tbody>
       </table>
       <div class="compara">
-        <div><span>Suma de parciales del archivo</span><b>S/ {_numero(suma)}</b></div>
+        <div><span>Suma de parciales del archivo</span><b>{moneda} {_numero(suma)}</b></div>
         <div><span>Suma menos costo directo declarado</span><b>{diferencia}</b></div>
       </div>
       {cambio}
@@ -169,7 +170,7 @@ def _referencia(cotejo):
       <tbody>{''.join(cambios)}</tbody></table></div></details></section>"""
 
 
-def _partidas(partidas, control):
+def _partidas(partidas, control, moneda="S/"):
     diferencias = set(control["diferencias"])
     pares = {}
     for a, b in control["repetidas"]:
@@ -202,7 +203,7 @@ def _partidas(partidas, control):
       </form>
       <div id="seleccion" class="linea" aria-live="polite">
         <span id="conteo">{len(partidas)} partidas</span>
-        <span>Suma de parciales visibles del archivo <b id="suma">S/ {_numero(control['parciales'])}</b></span>
+        <span>Suma de parciales visibles del archivo <b id="suma">{moneda} {_numero(control['parciales'])}</b></span>
       </div>
       <div class="lista" tabindex="0" role="region" aria-label="Detalle de las partidas">
         <table aria-label="Partidas de servicio">
@@ -237,7 +238,7 @@ function filtrar() {
     if (ver) { suma += importe; visibles++; }
   }
   const cents = (suma + 50000000n) / 100000000n;
-  porId("suma").textContent = "S/ " + (cents/100n).toLocaleString("en-US") + "." +
+  porId("suma").textContent = document.body.dataset.moneda + " " + (cents/100n).toLocaleString("en-US") + "." +
     String(cents%100n).padStart(2, "0");
   porId("conteo").textContent = visibles + " de " + registros.length + " partidas";
   porId("vacio").hidden = visibles !== 0;
@@ -254,6 +255,7 @@ filtrar();
 def guardar_informe(doc, control, destino: Path):
     """Escribe un HTML autónomo. El contenido del archivo nunca se interpreta como código."""
     cab = doc["cabecera"]
+    moneda = "US$" if cab.get("moneda_origen") == "USD" else "S/"
     numero = cab.get("cotizacion") or cab.get("codigo") or ""
     titulo = "Cotización " + escape(str(numero))
     codigo = cab.get("codigo") if cab.get("cotizacion") else ""
@@ -264,7 +266,7 @@ def guardar_informe(doc, control, destino: Path):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'sha256-{hash_js}'">
 <title>{titulo} · Cotejo de importes</title><style>{_CSS}</style></head>
-<body><header><div class="linea">
+<body data-moneda="{moneda}"><header><div class="linea">
   <b><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor"
     stroke-width="1.8" aria-hidden="true"><rect x="3" y="2" width="18" height="20" rx="2"/>
     <path d="M7 7h10M7 12h4M7 17h4M13 16l2 2 4-5"/></svg> Revisión de cotizaciones</b>
@@ -279,7 +281,7 @@ def guardar_informe(doc, control, destino: Path):
     {_datos(cab, control['avisos'])}
   </div>
   {_referencia(control.get('cotejo'))}
-  {_partidas(doc['partidas'], control)}
+  {_partidas(doc['partidas'], control, moneda)}
   <footer>Informe local de revisión. No acredita el registro ni la emisión en el ERP.</footer>
 </main>
 <script>{_JS}</script></body></html>"""

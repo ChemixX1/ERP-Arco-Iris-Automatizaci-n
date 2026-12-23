@@ -5,6 +5,7 @@ import re
 import unicodedata
 from urllib.parse import urlsplit
 from .control import validar
+from .unidades import UnidadesERP
 
 ORIGEN = "http://192.168.1.253"
 MODULO = "/Venta/CotizacionServicio"
@@ -72,8 +73,10 @@ class Sesion:
                 datos=json.loads(texto)
                 filas=datos["lista"] or []
                 lista.extend(filas)
-                if not completo or len(lista)>=int(datos["totalRows"]) or not filas:
+                if not completo or len(lista)==int(datos["totalRows"]):
                     return lista
+                if not filas or len(lista)>int(datos["totalRows"]):
+                    break
             except (ValueError,KeyError,TypeError) as exc:
                 raise ValueError(f"No se reconoció la lista del ERP en {ruta}.") from exc
         raise ValueError("No se pudo verificar todo el catálogo.")
@@ -84,9 +87,7 @@ class Sesion:
                  {"PadreId":padre,"Estado":1,"Codigo":"","Nombre":""},"Codigo",True)
         return self.catalogos[padre]
 
-    def _area(self,nombre):
-        if not nombre:
-            return None
+    def _areas(self):
         if not self.areas:
             texto=self._consulta("/General/Area/SelectOne")
             patron=re.search(r"\blet\s+data\s*=\s*",texto)
@@ -99,20 +100,25 @@ class Sesion:
                 for hijo in nodo.get("children") or []:
                     agregar(hijo)
             agregar(raiz)
-        return coincidir(self.areas,"nombre",nombre)
+        return self.areas
+
+    def _area(self,nombre):
+        return coincidir(self._areas(),"nombre",nombre) if nombre else None
 
     def _cliente(self,cab):
         if not (cab.get("ruc") or cab.get("cliente")):
             return None
         ruc=cab.get("ruc") or ""
         clientes=self._listar("/General/SocioNegocio/ListarPorPagina",
-           {"NroDocumento":ruc,"Nombre":"" if ruc else cab["cliente"],"Tipos[0]":1,"Tipos[1]":3},"Nombre")
+           {"NroDocumento":ruc,"Nombre":"" if ruc else cab["cliente"],"Tipos[0]":1,"Tipos[1]":3},"Nombre",completo=True)
         r=coincidir(clientes,"NroDocumento" if ruc else "Nombre",ruc or cab["cliente"])
         if r:
             return dict(id=r["Id"],nrodocumento=r["NroDocumento"],nombre=r["Nombre"],deudor=r.get("Deudor",False))
         return None
 
     def preparar(self,doc,servicio="",area="",cotejar=False):
+        from .destino import para_erp
+        doc = para_erp(doc, UnidadesERP(self._datos(7)))
         cab=dict(doc["cabecera"])
         cab["area"]=cab.get("area") or area
         control=validar({**doc,"cabecera":cab})
@@ -145,30 +151,24 @@ class Sesion:
                         raise ValueError(f"No se pudo consultar la ficha (HTTP {r.status}).")
                     ficha=leer_ficha(r.text(),cab["codigo"],cab["ruc"])
         if cab.get("cotizacion"):
-            cab["observacion"]=(cab.get("observacion","")+"\nCotización "+cab["cotizacion"]).strip()
+            cab["observacion"]=(cab.get("observacion","")+"\nCOTIZACIÓN "+cab["cotizacion"]).strip()
         if cab.get("pago") and "negociable" in cab["pago"].lower():
             cab["observacion"]+="\n"+cab["pago"]
         servicios=self._datos(6)
-        unidades=self._datos(7)
         filas=[]
         revisar=set(control["diferencias"])
-        sin_unidad=set()
         for i,orig in enumerate(doc["partidas"],1):
             f=dict(orig)
             codigo=f.get("codigo") or servicio
             dato=coincidir(servicios,"Nombre",codigo) or coincidir(servicios,"Codigo",codigo)
             if not dato:
                 raise ValueError(f"Fila {i}. Indique el servicio exacto del catálogo. Recibido {codigo!r}.")
-            f["codigo"]=dato["Nombre"]
-            um=coincidir(unidades,"Codigo",f["um"])
-            if not um:
-                sin_unidad.add(f["um"])
-            else:
-                f["um"]=um["Codigo"]
-            f["revisar"]=i in revisar or not um
+            f["codigo"]=dato["Nombre"].upper()
+            f["revisar"]=i in revisar or f.get("ajuste_um") == "global"
             filas.append(f)
-        if sin_unidad:
-            avisos.append("Unidades conservadas del documento sin coincidencia exacta en el catálogo: "+", ".join(sorted(sin_unidad)))
+        ajustes = sorted({f"{f['um_origen']} → {f['um']}" for f in filas if f.get("um_origen")})
+        if ajustes:
+            avisos.append("Unidades adaptadas al catálogo del ERP: " + ", ".join(ajustes))
         datos=dict(cab=cab,cliente=cliente,area=destino,filas=filas,
                    avisos=avisos,esperado=control["calculado"])
         if ficha:

@@ -60,7 +60,7 @@ def leer_tablas(ruta):
         if not grupo:
             avisos.append(f"{fila.ref}. Partida sin título de agrupador.")
         partidas.append(dict(item=item, agrupador=grupo, codigo='', descripcion=descripcion,
-                             um=um, cantidad=f"{cantidad:.2f}", precio=f"{precio:.2f}",
+                             um=um.upper(), cantidad=f"{cantidad:.2f}", precio=f"{precio:.2f}",
                              subtotal=f"{parcial:.2f}", origen=fila.ref))
     if not partidas:
         raise ValueError("No se reconocieron partidas con precios.")

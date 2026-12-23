@@ -25,7 +25,7 @@ class Agrupadores:
     def nombre(self):
         return " - ".join(titulo for _,titulo,_ in self.niveles)
 
-    def titulo(self, item, descripcion):
+    def titulo(self, item, descripcion, *, capitulo=False):
         """El capítulo sin puntos (como «2 ESTRUCTURAS») es un grupo simple.
 
         Un título jerárquico posterior lo sustituye. Los títulos con varios
@@ -38,7 +38,7 @@ class Agrupadores:
             if compuesto and subordinado(clave,padre):
                 break
             self.niveles.pop()
-        self.niveles.append((clave,texto,"." in str(item)))
+        self.niveles.append((clave,texto,capitulo or "." in str(item)))
 
     def partida(self, item, descripcion, siguiente="", explicito=""):
         if explicito:
