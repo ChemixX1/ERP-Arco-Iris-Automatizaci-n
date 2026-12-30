@@ -6,6 +6,8 @@ import re
 
 import pdfplumber
 
+from . import fuentes_pdf  # noqa: F401  Corrige la lectura de fuentes al importarse.
+
 
 def _buscar(texto, patron):
     """Devuelve el primer grupo, sin confundir saltos de línea con datos."""
@@ -144,13 +146,18 @@ def _celdas_visibles(fila):
     return [" ".join(str(texto).split()) for texto in fila if texto and str(texto).strip()]
 
 
+_DIVISA_PDF = re.compile(r"(?:US\$|S/\.?|USD|PEN|\$)\s*", re.I)
+_CIFRA_PDF = r"(?:\d+|\d{1,3}(?:,\d{3})+)\.\d+"
+_MONEDA_PDF = r"(?:US\$|S/\.?|\$)?"
+
+
 def _importe_celda(valor):
-    limpio = re.sub(r"(?:US\$|S/\.?|USD|PEN)\s*", "", valor, flags=re.I).strip()
-    return _numero(limpio) if re.fullmatch(r"(?:\d+|\d{1,3}(?:,\d{3})+)\.\d+", limpio) else ""
+    limpio = _DIVISA_PDF.sub("", str(valor).replace("\u00a0", " ")).strip()
+    return _numero(limpio) if re.fullmatch(_CIFRA_PDF, limpio) else ""
 
 
 def _dolares(texto):
-    return bool(re.search(r"US\$|\bUSD\b|D[ÓO]LARES(?:\s+AMERICANOS)?", texto, re.I))
+    return bool(re.search(r"US\$|(?<![\w\[])\$|\bUSD\b|D[ÓO]LARES(?:\s+AMERICANOS)?", texto, re.I))
 
 
 def _resumen_comercial(paginas, cabecera):
@@ -183,25 +190,25 @@ def _resumen_comercial(paginas, cabecera):
                 elif re.search(r"VALOR DE LA OFERTA|PRECIO A TODO COSTO", etiqueta, re.I) and importe:
                     hallado["total"] = importe
     if "subtotal" not in hallado:
-        valor = _buscar(texto, r"COSTO DIRECTO\s+([\d,.]+)")
+        valor = _buscar(texto, rf"COSTO DIRECTO\s+{_MONEDA_PDF}\s*({_CIFRA_PDF})")
         if valor:
             hallado["subtotal"] = _numero(valor)
     if "gastos" not in hallado:
         tasa = _buscar(texto, r"GASTOS GENERALES\s*\(\s*([\d.]+)\s*%\s*\)")
-        valor = _buscar(texto, r"GASTOS GENERALES\s*\(\s*[\d.]+\s*%\s*\)\s*([\d,.]+)")
+        valor = _buscar(texto, rf"GASTOS GENERALES\s*\(\s*[\d.]+\s*%\s*\)\s*{_MONEDA_PDF}\s*({_CIFRA_PDF})")
         if tasa:
             cabecera["gastos"] = tasa
         if valor:
             hallado["gastos"] = _numero(valor)
     if "utilidad" not in hallado:
         tasa = _buscar(texto, r"UTILIDAD\s*\(\s*([\d.]+)\s*%\s*\)")
-        valor = _buscar(texto, r"UTILIDAD\s*\(\s*[\d.]+\s*%\s*\)\s*([\d,.]+)")
+        valor = _buscar(texto, rf"UTILIDAD\s*\(\s*[\d.]+\s*%\s*\)\s*{_MONEDA_PDF}\s*({_CIFRA_PDF})")
         if tasa:
             cabecera["utilidad"] = tasa
         if valor:
             hallado["utilidad"] = _numero(valor)
     if "total" not in hallado:
-        valor = _buscar(texto, r"Valor de la Oferta\s+(?:US\$|S/\.?)?\s*([\d,.]+)")
+        valor = _buscar(texto, rf"Valor de la Oferta\s+{_MONEDA_PDF}\s*({_CIFRA_PDF})")
         if valor:
             hallado["total"] = _numero(valor)
     hallado.setdefault("descuento", "0.00")

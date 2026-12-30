@@ -32,38 +32,76 @@ def criterio_fecha(opciones):
     return "confirmada" if opciones.get("documentDate") is True else "consultar"
 
 
-def leer(path, hoja=None, *, moneda_origen=None, tasa=None, criterio_fecha=None):
-    """Con una moneda explícita, confirmar la divisa antes de cotejar los importes originales."""
+def moneda_ui(cab):
+    """Devuelve PEN o USD según la cabecera ya leída."""
+    return "USD" if cab.get("moneda_origen") == "USD" else "PEN"
+
+
+def _moneda_archivo(cab):
+    from .excel import _MONEDAS
+    declarada = str(cab.get("moneda") or "").strip().upper()
+    if declarada:
+        if declarada not in _MONEDAS:
+            raise ValueError("No se reconoce la moneda del archivo.")
+        return "USD" if _MONEDAS[declarada] == "DOLARES_AMERICANOS" else "PEN"
+    if cab.get("moneda_origen") == "USD":
+        return "USD"
+    return None
+
+
+def _leer_excel_segun_filtro(path, hoja, moneda_origen, criterio_fecha, primera_hoja):
+    from .excel import FechaDocumental, HojaPendiente, leer_excel
+    def importar(usd):
+        return leer_excel(path, hoja, usd=usd, criterio_fecha=criterio_fecha, primera_hoja=primera_hoja)
+
+    usd = moneda_origen == "USD"
+    try:
+        return importar(usd)
+    except (HojaPendiente, FechaDocumental):
+        raise
+    except ValueError as error:
+        texto = str(error).lower()
+        if moneda_origen and not usd and ("dólares" in texto or "dolares" in texto):
+            return importar(True)
+        if usd and "soles" in texto:
+            doc = importar(False)
+            cab = doc["cabecera"]
+            if _moneda_archivo(cab) is None:
+                cab["moneda"] = "SOLES"
+            cab.pop("moneda_origen", None)
+            return doc
+        raise
+
+
+def leer(path, hoja=None, *, moneda_origen=None, tasa=None, criterio_fecha=None, crear=False):
+    """Lee el archivo y, con un filtro de moneda, concilia Soles o Dólares con lo detectado."""
     if moneda_origen not in (None, "USD", "PEN"):
         raise ValueError("Selecciona Soles o Dólares como moneda del archivo.")
-    if moneda_origen == "USD":
-        if not tasa:
-            raise ValueError("Indica el tipo de cambio en soles por dólar.")
-        tasa = str(cambio(tasa))
-    elif moneda_origen == "PEN" and tasa:
-        raise ValueError("El tipo de cambio solo se aplica a precios en dólares.")
+    tasa = str(tasa).strip() if tasa not in (None, "") else None
     path=Path(path)
     if path.suffix.lower()==".pdf":
         from .pdf_erp import leer_pdf
         doc = leer_pdf(path)
     else:
-        from .excel import leer_excel
-        doc = leer_excel(path, hoja, usd=moneda_origen == "USD", criterio_fecha=criterio_fecha)
+        doc = _leer_excel_segun_filtro(path, hoja, moneda_origen, criterio_fecha, primera_hoja=crear)
     if moneda_origen:
-        from .excel import _MONEDAS
         cab = doc["cabecera"]
-        declarada = str(cab.get("moneda") or "").strip().upper()
-        if declarada and declarada not in _MONEDAS:
-            raise ValueError("No se reconoce la moneda del archivo.")
-        declarada = _MONEDAS.get(declarada)
-        if moneda_origen == "USD":
-            if declarada == "SOLES":
-                raise ValueError("El archivo indica soles. Selecciona Soles o revisa el documento.")
-            cab.update(moneda="DOLARES_AMERICANOS", moneda_origen="USD", valor_cambio=tasa)
+        detectada = _moneda_archivo(cab)
+        en_dolares = detectada == "USD" or (detectada is None and moneda_origen == "USD")
+        if en_dolares:
+            cab.update(moneda="DOLARES_AMERICANOS", moneda_origen="USD")
+            if tasa:
+                cab["valor_cambio"] = str(cambio(tasa))
+            elif crear and "hoja" in doc and detectada == "USD" and cab.get("valor_cambio"):
+                # Solo en Crear, si el propio Excel declara dólares y una tasa válida.
+                doc["tasa_documento"] = str(cambio(cab["valor_cambio"]))
+                cab["valor_cambio"] = doc["tasa_documento"]
+            else:
+                # Completar puede tomar el tipo de cambio de la ficha. Si no, la UI lo pide.
+                cab.pop("valor_cambio", None)
         else:
-            if declarada == "DOLARES_AMERICANOS" or cab.get("moneda_origen") == "USD":
-                raise ValueError("El archivo indica dólares. Selecciona Dólares e ingresa el tipo de cambio.")
             cab["moneda"] = "SOLES"
+            cab.pop("moneda_origen", None)
     return preparar_descripciones(doc)
 
 

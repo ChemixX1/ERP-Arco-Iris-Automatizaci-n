@@ -14,3 +14,4 @@ Revision/
 *.env
 *.png
 *.jpg
+tests/*_local.py

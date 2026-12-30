@@ -52,15 +52,10 @@ def comparar(lineas, modelo):
                 j = indice[clave].pop()
                 pares[i] = j
                 del disponibles[j], pendientes[i]
-    for i in list(pendientes):
-        if i in disponibles:
-            pares[i] = i
-            del disponibles[i], pendientes[i]
-    for i, j in list(zip(pendientes, disponibles)):
-        pares[i] = j
-        del disponibles[j], pendientes[i]
+    # Una partida distinta no se empareja solo por ocupar la misma fila.
+    # En Completar se conserva el ERP y se agrega lo que falta. En Reemplazar todo se quita lo que sobra.
     diferencias = [
         dict(sourceIndex=i, targetIndex=j, source=archivo[i], target=erp[j], item=str(lineas[i].get("item", "")))
         for i, j in sorted(pares.items())
     ]
-    return diferencias, list(pendientes)
+    return diferencias, list(pendientes), list(disponibles)

@@ -7,9 +7,9 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
 
-from envio_directo import ejecutar, enviar
+from envio_directo import ejecutar, enviar, verificar
 from cotiza.erp import Sesion
-from modelo_erp import preparar, otros_guardados, RevisionPendiente
+from modelo_erp import preparar, otros_guardados, RevisionPendiente, mismo_importe
 
 
 class DirectoTest(unittest.TestCase):
@@ -44,8 +44,9 @@ class DirectoTest(unittest.TestCase):
         opciones=dict(token=vista["token"], rates="file")
         with patch("envio_directo.leer_actual",return_value=self.actual),patch("envio_directo.verificar",return_value=True):
             self.assertTrue(enviar(self.s,plan,opciones,self.path)["verified"])
-            with self.assertRaisesRegex(ValueError,"pendiente"):
-                enviar(self.s,plan,opciones,self.path)
+            repetido=enviar(self.s,plan,opciones,self.path)
+        self.assertTrue(repetido["verified"])
+        self.assertEqual(repetido["code"],vista["code"])
         self.s.guardar.assert_called_once()
         modelo,cuerpo=self.s.guardar.call_args.args
         self.assertEqual(modelo["observacion"],"Se conserva")
@@ -59,10 +60,10 @@ class DirectoTest(unittest.TestCase):
         self.actual["utilidad"]="5"
         with patch("envio_directo.leer_actual",return_value=self.actual),self.assertRaisesRegex(ValueError,"cambió"):
             enviar(self.s,plan,dict(token=plan[0]["token"],rates="erp"),self.path)
-        self.doc["partidas"][0]["descripcion"]="Otra"
+        self.doc["partidas"][0].update(precio="700",subtotal="700")
         with self.assertRaises(RevisionPendiente) as diferencia:
             preparar(self.s,self.doc,self.op)
-        self.assertEqual(diferencia.exception.datos["conflicts"][0]["source"]["descripcion"],"OTRA")
+        self.assertEqual(diferencia.exception.datos["conflicts"][0]["source"]["descripcion"],"MOVILIZACIÓN")
         self.s.guardar.assert_not_called()
 
     def test_destino_elegido_y_solo_texto_nuevo_en_mayusculas(self):
@@ -166,7 +167,7 @@ class DirectoTest(unittest.TestCase):
         datos=dict(action="preview",source="prueba.xls",options=self.op)
         with patch("envio_directo.leer",return_value=self.doc):
             vista=ejecutar(datos,self.s)
-            self.assertEqual(vista, {"required":{"needsRate":True,"services":["OBRAS CIVILES"]}})
+            self.assertEqual(vista, {"required":{"needsRate":True,"services":["OBRAS CIVILES"],"currency":"USD"}})
             self.op.update(service="OBRAS CIVILES",rate="3.50")
             vista=ejecutar(datos,self.s)
             self.assertEqual(vista["erpTotal"],"3150.00")
@@ -174,14 +175,14 @@ class DirectoTest(unittest.TestCase):
             self.s.guardar.assert_not_called()
 
     def test_resolver_partidas_distintas_y_agregar_el_resto(self):
-        self.doc["partidas"][0].update(descripcion="Conexión nueva",precio="700",subtotal="700")
+        self.doc["partidas"][0].update(precio="700",subtotal="700")
         with self.assertRaises(RevisionPendiente) as err:
             preparar(self.s,self.doc,self.op)
         revision=err.exception.datos
         self.assertEqual((revision["matched"],revision["newCount"]),(0,1))
         for accion,cuenta,parciales,primera in (
             ("keep",2,"900.00","MOVILIZACIÓN"),
-            ("replace",2,"800.00","CONEXIÓN NUEVA"),
+            ("replace",2,"800.00","MOVILIZACIÓN"),
             ("append",3,"1600.00","MOVILIZACIÓN"),
         ):
             op=dict(self.op,resolution=dict(key=revision["key"],choices=[accion]))
@@ -193,22 +194,62 @@ class DirectoTest(unittest.TestCase):
             self.assertEqual([f["orden"] for f in m["otros"]],list(range(cuenta)))
             self.assertEqual(vista["kept"],int(accion=="keep"))
             self.assertEqual(vista["updated"],int(accion=="replace"))
+        reemplazo=preparar(self.s,self.doc,dict(self.op,strategy="replaceAll",
+            resolution=dict(key=revision["key"],choices=["replace"])))
+        self.assertEqual(reemplazo[1]["otros"][0]["precio"],"700")
+        self.s.guardar.assert_not_called()
+
+    def test_completar_deja_coincidencias_y_solo_agrega_faltantes(self):
+        self.actual["detalles"].append(dict(orden=1,agrupador="CIERRE",descripcion="LIMPIEZA",
+            cantidad="1.00",unidadMedida="GLB",codigo="OBRAS CIVILES"))
+        self.actual["otros"].append(dict(orden=1,item=0,descripcion="Limpieza",precio="40.00"))
+        vista,modelo,_,_=preparar(self.s,self.doc,dict(self.op,strategy="missing"))
+        self.assertEqual((vista["previous"],vista["count"],vista["removed"]),(2,3,0))
+        self.assertEqual([fila["descripcion"] for fila in modelo["detalles"]],
+                         ["MOVILIZACIÓN","LIMPIEZA","NUEVO"])
+        self.assertEqual(modelo["otros"][0]["precio"],"800.00")
+        self.assertEqual(modelo["otros"][1],self.actual["otros"][1])
+        self.doc["partidas"][0].update(precio="700",subtotal="700")
+        with self.assertRaises(RevisionPendiente) as err:
+            preparar(self.s,self.doc,dict(self.op,strategy="missing"))
+        vista,modelo,_,_=preparar(self.s,self.doc,dict(self.op,strategy="missing",
+            resolution=dict(key=err.exception.datos["key"],choices=["keep"])))
+        self.assertEqual([fila["descripcion"] for fila in modelo["detalles"]],
+                         ["MOVILIZACIÓN","LIMPIEZA","NUEVO"])
+        self.assertEqual(modelo["otros"][0]["precio"],"800.00")
+        self.assertEqual(vista["kept"],1)
+        self.s.guardar.assert_not_called()
+
+    def test_reemplazar_todo_quita_la_partida_que_sobra_en_el_erp(self):
+        self.actual["detalles"].append(dict(orden=1,agrupador="CIERRE",descripcion="LIMPIEZA",
+            cantidad="1.00",unidadMedida="GLB",codigo="OBRAS CIVILES"))
+        self.actual["otros"].append(dict(orden=1,item=0,descripcion="Limpieza",precio="40.00"))
+        self.doc["partidas"]=self.doc["partidas"][:1]
+        vista,modelo,_,_=preparar(self.s,self.doc,self.op)
+        self.assertEqual((vista["previous"],vista["count"]),(2,2))
+        self.assertEqual(modelo["detalles"][1]["descripcion"],"LIMPIEZA")
+        vista,modelo,_,_=preparar(self.s,self.doc,dict(self.op,strategy="replaceAll"))
+        self.assertEqual((vista["previous"],vista["count"],vista["removed"]),(1,1,1))
+        self.assertEqual([fila["descripcion"] for fila in modelo["detalles"]],["MOVILIZACIÓN"])
+        self.assertEqual([fila["orden"] for fila in modelo["otros"]],[0])
+        self.doc["partidas"][0].update(descripcion="Conexión nueva",precio="700",subtotal="700")
+        plan=preparar(self.s,self.doc,dict(self.op,strategy="replaceAll"))
+        self.assertEqual((plan[0]["count"],plan[0]["removed"]),(1,2))
+        self.assertEqual([fila["descripcion"] for fila in plan[1]["detalles"]],["CONEXIÓN NUEVA"])
         self.s.guardar.assert_not_called()
 
     def test_reemplazo_sin_nuevas_y_cambio_durante_revision(self):
         self.doc["partidas"]=self.doc["partidas"][1:]
-        with self.assertRaises(RevisionPendiente) as err:
-            preparar(self.s,self.doc,self.op)
-        op=dict(self.op,resolution=dict(key=err.exception.datos["key"],choices=["replace"]))
-        plan=preparar(self.s,self.doc,op)
-        self.assertEqual((plan[0]["count"],plan[0]["updated"],plan[0]["erpTotal"]),(1,1,"100.00"))
+        plan=preparar(self.s,self.doc,dict(self.op,strategy="replaceAll"))
+        self.assertEqual((plan[0]["count"],plan[0]["removed"],plan[0]["erpTotal"]),(1,1,"100.00"))
+        op=dict(self.op,strategy="replaceAll")
         with patch("envio_directo.leer_actual",return_value=self.actual),patch("envio_directo.verificar",return_value=True):
             envio=enviar(self.s,plan,dict(token=plan[0]["token"],rates="erp"),self.path)
             self.assertTrue(envio["verified"])
         self.s.guardar.assert_called_once()
         self.actual["observacion"]="Cambió la ficha"
-        with self.assertRaises(RevisionPendiente):
-            preparar(self.s,self.doc,op)
+        nuevo=preparar(self.s,self.doc,op)
+        self.assertNotEqual(nuevo[0]["original"],plan[0]["original"])
 
     def test_mismo_contenido_en_otro_orden_y_partidas_repetidas(self):
         original=deepcopy(self.doc["partidas"][0])
@@ -227,18 +268,58 @@ class DirectoTest(unittest.TestCase):
         self.assertEqual((vista["previous"],vista["count"]),(2,2))
         self.assertEqual(m,self.actual)
 
-    def test_red_incierta_no_reintenta(self):
+    def test_reintento_reemplaza_si_el_erp_no_tiene_el_pdf(self):
         plan=preparar(self.s,self.doc,self.op)
-        self.s.guardar.side_effect=TimeoutError()
-        with patch("envio_directo.leer_actual",return_value=self.actual):
-            for error in ("sin confirmar","pendiente"):
-                with self.assertRaisesRegex(ValueError,error):
-                    enviar(self.s,plan,dict(token=plan[0]["token"],rates="erp"),self.path)
-        self.s.guardar.assert_called_once()
+        opciones=dict(token=plan[0]["token"],rates="erp")
+        self.s.guardar.side_effect=[TimeoutError(),None]
+        with patch("envio_directo.leer_actual",return_value=self.actual),patch("envio_directo.verificar",side_effect=[False,True]):
+            with self.assertRaisesRegex(ValueError,"sin confirmar"):
+                enviar(self.s,plan,opciones,self.path)
+            self.assertTrue(enviar(self.s,plan,opciones,self.path)["verified"])
+        self.assertEqual(self.s.guardar.call_count,2)
 
     def test_desgloses(self):
         with self.assertRaisesRegex(ValueError,"desgloses"):
             otros_guardados("Detalles: [{id: '1', cargos:[{precio:900}]}], ObtenerModelo: function(){}",1)
+
+    def test_otros_acepta_signos_y_entidades_del_excel(self):
+        pagina = ("Detalles: [{id: '1', cargos:[], materiales:[], equipos:[], transportes:[], "
+                  "viaticos:[], seguros:[], otros:[{item:0, descripcion:`TUBO [1/2] &quot;A&quot; \\`B\\``, "
+                  "precio:30.375}], proveedores:[]}], ObtenerModelo: function(){}")
+        filas = otros_guardados(pagina, 1)
+        self.assertEqual(filas[0]["descripcion"], 'TUBO [1/2] "A" `B`')
+        self.assertEqual(filas[0]["precio"], "30.375")
+        self.assertTrue(mismo_importe("30.375", "30.38"))
+        self.assertFalse(mismo_importe("30.12", "30.13"))
+
+    def test_confirma_subida_aunque_el_erp_normalice_el_excel(self):
+        plan = preparar(self.s, self.doc, self.op)
+        enviado = plan[1]
+        enviado["fecha"] = "28/12/2026"
+        guardado = deepcopy(enviado)
+        guardado["fecha"] = "28/12/2026 00:00:00"
+        guardado["detalles"][0]["cantidad"] = "1.00"
+        guardado["detalles"][0]["descripcion"] = guardado["detalles"][0]["descripcion"].replace("\n", " ")
+        guardado["otros"][0]["precio"] = "800.00"
+        def leer(*_args):
+            return deepcopy(guardado if self.s.guardar.called else self.actual)
+        with patch("envio_directo.leer_actual", return_value=guardado):
+            self.assertTrue(verificar(self.s, "CS-001-000042", enviado))
+        with patch("envio_directo.leer_actual", side_effect=leer):
+            recibo = enviar(self.s, plan, dict(token=plan[0]["token"], rates="erp"), self.path)
+        self.assertTrue(recibo["verified"])
+        self.s.guardar.assert_called_once()
+
+    def test_no_confirma_si_el_precio_guardado_es_otro(self):
+        plan = preparar(self.s, self.doc, self.op)
+        guardado = deepcopy(plan[1])
+        guardado["otros"][0]["precio"] = "1"
+        def leer(*_args):
+            return deepcopy(guardado if self.s.guardar.called else self.actual)
+        with patch("envio_directo.leer_actual", side_effect=leer):
+            with self.assertRaisesRegex(ValueError, "sin confirmar"):
+                enviar(self.s, plan, dict(token=plan[0]["token"], rates="erp"), self.path)
+        self.s.guardar.assert_called_once()
 
     def test_unidad_retirada_no_se_reenvia_ni_se_modifica_sin_elegir(self):
         self.actual["detalles"][0]["unidadMedida"] = "HH"

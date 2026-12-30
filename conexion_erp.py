@@ -1,10 +1,8 @@
 """Sesión del ERP limitada a los catálogos y las cotizaciones de servicios."""
-import ctypes
 import json
 import os
 import re
 import threading
-from ctypes import wintypes
 from datetime import date, datetime
 from http.client import HTTPConnection
 from http.cookies import SimpleCookie
@@ -20,45 +18,17 @@ CARPETA = Path(os.environ["LOCALAPPDATA"]) / "ArcoIris" / "Cotizaciones"
 COOKIES = threading.Lock()
 PERMITIDAS = {LOGIN, NUEVO, LISTA, "/General/Area/SelectOne",
               "/General/Dato/ListarPorPagina", "/General/SocioNegocio/ListarPorPagina"}
+CONSULTAS = {LISTA: "cotizaciones", "/General/SocioNegocio/ListarPorPagina": "clientes",
+             "/General/Dato/ListarPorPagina": "servicios y unidades", "/General/Area/SelectOne": "áreas"}
 
 
-class Blob(ctypes.Structure):
-    _fields_ = [("size", wintypes.DWORD), ("data", ctypes.c_void_p)]
-
-
-def proteger(datos, guardar):
-    memoria = ctypes.create_string_buffer(datos)
-    entrada = Blob(len(datos), ctypes.addressof(memoria))
-    salida = Blob()
-    crypt = ctypes.windll.crypt32
-    funcion = crypt.CryptProtectData if guardar else crypt.CryptUnprotectData
-    if not funcion(ctypes.byref(entrada), None, None, None, None, 1, ctypes.byref(salida)):
-        raise ValueError("Windows no pudo abrir la credencial del ERP para este usuario.")
-    try:
-        return ctypes.string_at(salida.data, salida.size)
-    finally:
-        ctypes.memset(salida.data, 0, salida.size)
-        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(salida.data))
-
-
-def configurar(usuario, clave):
-    sesion = Conexion(usuario, clave)
-    sesion.listado(limite=1)
-    CARPETA.mkdir(parents=True, exist_ok=True)
-    destino = CARPETA/"acceso.bin"
-    if destino.exists():
-        if json.loads(proteger(destino.read_bytes(), False)) == [usuario, clave]:
-            return
-        raise ValueError("Ya existe otro acceso para este usuario de Windows.")
-    with destino.open("xb") as archivo:
-        archivo.write(proteger(json.dumps([usuario, clave]).encode(), True))
-
-
-def conectar():
-    destino = CARPETA/"acceso.bin"
-    if not destino.is_file():
-        raise ValueError("Falta configurar el acceso al ERP para este usuario de Windows.")
-    return Conexion(*json.loads(proteger(destino.read_bytes(), False)))
+def conectar(acceso=None):
+    # El acceso llega desde la sesión de Supabase y solo vive durante esta operación.
+    acceso = acceso if isinstance(acceso, dict) else {}
+    usuario, clave = acceso.get("user"), acceso.get("password")
+    if not isinstance(usuario, str) or not usuario or not isinstance(clave, str) or not clave:
+        raise ValueError("No se recibió el acceso al ERP. Vuelve a iniciar sesión.")
+    return Conexion(usuario, clave)
 
 
 class Conexion(Sesion):
@@ -97,6 +67,9 @@ class Conexion(Sesion):
                 if res.status!=302 or res.getheader("Location") not in ("/",ORIGEN+"/"):
                     raise ValueError("El ERP rechazó el acceso.")
             elif res.status != 200:
+                consulta = CONSULTAS.get(ruta.split("?")[0])
+                if consulta:
+                    raise ValueError(f"El ERP no pudo completar la búsqueda de {consulta} (HTTP {res.status}).")
                 raise ValueError(f"El ERP respondió HTTP {res.status}.")
             return texto
         finally:

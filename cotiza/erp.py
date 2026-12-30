@@ -25,6 +25,11 @@ def normal(s):
     return " ".join(unicodedata.normalize("NFKD",str(s)).encode("ascii","ignore").decode().upper().split())
 
 
+def texto_busqueda(texto):
+    """El buscador del ERP falla con un apóstrofo. Se busca lo anterior y el texto completo se compara aquí."""
+    return texto.split("'")[0].strip()
+
+
 def coincidir(lista,campo,valor):
     coincidencias = [r for r in lista if normal(r.get(campo,''))==normal(valor)]
     return coincidencias[0] if len(coincidencias)==1 else None
@@ -94,23 +99,30 @@ class Sesion:
             if not patron:
                 raise ValueError("El ERP cambió la selección de áreas.")
             raiz,_=json.JSONDecoder().raw_decode(texto[patron.end():])
-            def agregar(nodo):
-                if str(nodo.get("id","0")).isdigit() and int(nodo["id"])>0:
-                    self.areas.append(dict(nombre=nodo["text"],id=nodo["id"]))
+            def agregar(nodo, ruta=()):
+                nombre = nodo.get("text") or ""
+                if nombre and str(nodo.get("id", "")).isdigit() and int(nodo["id"]) > 0:
+                    self.areas.append(dict(nombre=nombre, id=nodo["id"], ruta=ruta))
                 for hijo in nodo.get("children") or []:
-                    agregar(hijo)
-            agregar(raiz)
+                    agregar(hijo, ruta + (normal(nombre),))
+            for nodo in raiz if isinstance(raiz, list) else [raiz]:
+                agregar(nodo)
         return self.areas
 
-    def _area(self,nombre):
-        return coincidir(self._areas(),"nombre",nombre) if nombre else None
+    def _area(self, nombre, *, gerencia=None):
+        if not nombre:
+            return None
+        areas = self._areas()
+        if gerencia:
+            areas = [area for area in areas if normal(gerencia) in area["ruta"]]
+        return coincidir(areas, "nombre", nombre)
 
     def _cliente(self,cab):
         if not (cab.get("ruc") or cab.get("cliente")):
             return None
         ruc=cab.get("ruc") or ""
         clientes=self._listar("/General/SocioNegocio/ListarPorPagina",
-           {"NroDocumento":ruc,"Nombre":"" if ruc else cab["cliente"],"Tipos[0]":1,"Tipos[1]":3},"Nombre",completo=True)
+           {"NroDocumento":ruc,"Nombre":"" if ruc else texto_busqueda(cab["cliente"]),"Tipos[0]":1,"Tipos[1]":3},"Nombre",completo=True)
         r=coincidir(clientes,"NroDocumento" if ruc else "Nombre",ruc or cab["cliente"])
         if r:
             return dict(id=r["Id"],nrodocumento=r["NroDocumento"],nombre=r["Nombre"],deudor=r.get("Deudor",False))

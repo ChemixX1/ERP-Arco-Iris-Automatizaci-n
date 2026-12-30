@@ -25,10 +25,11 @@ def _aliases(campos):
 
 
 _COLUMNAS = _aliases({
-    "item": ["nro", "n", "nº", "num", "número", "n° partida", "n° item", "nro item", "nro partida", "orden"],
+    "item": ["nro", "n", "nº", "num", "número", "n° partida", "n° de partida", "n° item", "nro item", "nro partida", "orden"],
     "agrupador": ["grupo", "rubro", "sección", "capítulo", "categoría"],
-    "codigo": ["cod", "código servicio", "cod servicio", "código de servicio", "código del servicio"],
-    "descripcion": ["descripción de partida", "descripción de la partida", "detalle",
+    "codigo": ["cod", "código servicio", "cod servicio", "código de servicio", "código del servicio", "código ERP"],
+    "servicio": ["servicio ERP", "tipo de servicio"],
+    "descripcion": ["descripción de partida", "descripción de la partida", "descrición de la partida", "detalle",
                     "descripción del servicio", "concepto", "descripción servicio", "actividad"],
     "cantidad": ["cant", "cantid", "metrado", "metr", "qty", "metrado/cant", "metrado/cantidad", "cant/metrado"],
     "um": ["unidad", "unidad medida", "unidad de medida", "unid", "und", "ud",
@@ -44,7 +45,9 @@ _CABECERA = _aliases({
     "codigo": ["código de cotización", "caim"], "cotizacion": ["nro cotización", "cotización n°"],
     "fecha": ["fecha de cotización", "fecha de emisión"],
     "ruc": ["ruc cliente", "ruc del cliente"], "cliente": ["razón social"],
-    "descripcion": ["proyecto", "descripción del servicio", "asunto", "obra"],
+    "descripcion": ["proyecto", "descripción del servicio", "asunto", "obra", "obra / proyecto"],
+    "servicio": ["servicio ERP", "tipo de servicio", "rubro", "especialidad", "rubro / especialidad"],
+    "codigo_servicio": ["código de servicio", "código del servicio", "cod servicio", "código ERP"],
     "solicitante": ["atención"], "observacion": ["observaciones"],
     "moneda": ["tipo de moneda", "tipo moneda"], "valor_cambio": ["tipo de cambio", "tc", "tipo cambio"],
     "gastos": ["gastos generales", "gasto general", "gg", "costo indirecto"],
@@ -61,8 +64,10 @@ _RESUMEN = _aliases({
     "gastos": ["gastos generales", "gasto general", "gg", "costo indirecto"],
     "utilidad": ["utilidades"], "descuento": ["dcto", "dsto"],
     "total": ["total general", "total sin igv", "oferta", "monto ofertado", "total oferta", "valor de la oferta",
-              "total ofertado", "total afecto", "valor venta", "valor de venta"],
-    "igv": [], "total_con_igv": ["total incluye igv", "total incluido igv"],
+              "total ofertado", "total afecto", "valor venta", "valor de venta", "presupuesto total sin igv",
+              "total valor venta"],
+    "igv": ["imp. general a venta"], "total_con_igv": ["total incluye igv", "total incluido igv",
+                                                       "total del presupuesto incluido igv"],
 })
 _RECARGOS = {"tamano", "porcentaje_pago"}
 _TASAS = {"gastos", "utilidad", "descuento", "igv"} | _RECARGOS
@@ -144,18 +149,23 @@ def _numero(celda, campo, usd=False):
         raise ValueError(f"valor fuera de rango en {campo}")
     if campo in _RECARGOS | {"pa"} and numero:
         raise ValueError("el precio adicional (PA) por tamaño o condición de pago aún no se admite")
-    if campo in {"precio", "cantidad", "subtotal", "importe"} and numero.as_tuple().exponent < -10:
+    porcentaje_excel = campo in _TASAS and type(valor) in (int, float)
+    if (campo in {"precio", "cantidad", "subtotal", "importe"} or porcentaje_excel) and numero.as_tuple().exponent < -10:
         numero = numero.quantize(Decimal("0.0000000001"), ROUND_HALF_UP)
     return format(numero, "f")
 
 
-def _columnas(fila, usd=False):
+def _columnas(fila, usd=False, *, oferta=False):
     indices = {}
     repetidas = set()
     for i, celda in fila.items():
         texto = _texto(celda)
         clave = _clave(_DIVISA.sub("", _DOLARES.sub("", texto)))
         nombre = "item" if texto == "#" else _COLUMNAS.get(clave)
+        if oferta and clave == "subtotal" and "subtotal" in indices:
+            anterior = _texto(fila[indices["subtotal"]])
+            if _clave(_DIVISA.sub("", anterior)) == "parcial":
+                nombre = "total_capitulo"
         if nombre:
             if nombre in indices:
                 repetidas.add(nombre)
@@ -163,11 +173,17 @@ def _columnas(fila, usd=False):
     for i, celda in fila.items():
         if _clave(_texto(celda)) == "partida":
             indices.setdefault("item" if "descripcion" in indices else "descripcion", i)
+    if "servicio" in indices:
+        if "descripcion" not in indices:
+            indices["descripcion"] = indices.pop("servicio")
+        elif "codigo" not in indices or _clave(_texto(fila[indices["codigo"]])) in {"cod", "codigo"}:
+            # Cuando el libro distingue Código (ítem) de Servicio, manda Servicio.
+            indices["codigo"] = indices.pop("servicio")
     if not _MINIMAS.issubset(indices):
         return None
     if repetidas:
         raise ValueError("columnas repetidas de " + ", ".join(sorted(repetidas)))
-    for campo in ("precio", "subtotal"):
+    for campo in ("precio", "subtotal", "total_capitulo"):
         if campo in indices:
             _comprobar_divisa(_texto(fila[indices[campo]]), usd)
     return indices
@@ -188,6 +204,13 @@ class HojaPendiente(ValueError):
         super().__init__(mensaje + ", ".join(hojas))
 
 
+def primera_visible(libro):
+    for hoja in libro.worksheets:
+        if hoja.sheet_state == "visible":
+            return hoja.title
+    raise ValueError("El Excel no tiene una hoja visible para importar.")
+
+
 def _elegir(libro, nombre, usd=False):
     if nombre and nombre not in libro.sheetnames:
         raise HojaPendiente(f"No existe la hoja {nombre!r}. Disponibles: ", libro.sheetnames)
@@ -203,9 +226,12 @@ def _elegir(libro, nombre, usd=False):
     for hoja in hojas:
         if not nombre and hoja in auxiliares and any(h not in auxiliares for h, _, _ in candidatas):
             break
+        oferta = False
         for n, fila in _filas(hoja):
             try:
-                columnas = _columnas(fila, usd)
+                if len(fila) == 1 and _clave(_texto(next(iter(fila.values())))) == "planilladepresentaciondeoferta":
+                    oferta = True
+                columnas = _columnas(fila, usd, oferta=oferta)
             except ValueError as error:
                 raise ValueError(f"{hoja.title}, fila {n}: {error}") from error
             if columnas:
@@ -357,6 +383,8 @@ def _partida(fila, columnas, grupo, numero, usd=False):
     celdas = {clave: fila.get(i) for clave, i in columnas.items()}
     partida = {clave: _texto(celdas.get(clave)) for clave in
                ("item", "agrupador", "codigo", "descripcion", "um")}
+    if not partida["codigo"]:
+        partida["codigo"] = _texto(celdas.get("servicio"))
     faltan = [k for k in sorted(_MINIMAS) if celdas[k] is None]
     if faltan:
         raise ValueError("faltan datos de " + ", ".join(faltan))
@@ -397,6 +425,8 @@ def _leer(hoja, formulas, inicio, columnas, usd=False, criterio_fecha=None):
     control = _control_documental(hoja, inicio, criterio_fecha)
     estructura = False
     membrete = False
+    oferta, fecha_oferta = False, None
+    totales_oferta = []
     grupos, pendiente, cache = Agrupadores(), None, False
     anterior_con_precio = None
     capitulos, parciales = [], {}
@@ -419,21 +449,38 @@ def _leer(hoja, formulas, inicio, columnas, usd=False, criterio_fecha=None):
                 continue
             if n < inicio:
                 claves = {_clave(_texto(c)) for c in fila.values()}
+                if "estructuradecostosdegranalladoypintura" in claves:
+                    membrete = True
+                if "planilladepresentaciondeoferta" in claves:
+                    oferta, membrete = True, False
+                    continue
                 if not estructura and ("sistemaintegradodegestion" in claves or "aimcomfor003" in claves):
                     membrete = True
                 if "estructuradecostosdetallado" in claves or "estructuradecostos" in claves:
                     estructura, membrete = True, False
                     continue
                 if membrete:
+                    if len(fila) == 1:
+                        celda = next(iter(fila.values()))
+                        if isinstance(celda.value, date):
+                            fecha_oferta = _texto(celda)
                     continue
                 _cabecera({i: c for i, c in fila.items() if (n, i) not in control}, cabecera)
                 if estructura and "moneda" in claves and cabecera.get("moneda") == "DOLARES_AMERICANOS":
                     cabecera["moneda_origen"] = "USD"
                 continue
             if n == inicio:
+                if oferta and fecha_oferta:
+                    cabecera.setdefault("fecha", fecha_oferta)
                 continue
-            if _columnas(fila, cabecera.get("moneda_origen") == "USD"):
+            if _columnas(fila, cabecera.get("moneda_origen") == "USD", oferta=oferta):
                 raise ValueError("hay otra tabla de partidas en la misma hoja")
+            if oferta and "subtotal" in columnas:
+                # En COM-FR-003, a la derecha del presupuesto hay cálculos auxiliares (USD/m²).
+                limite = max(columnas.values())
+                fila = {i: c for i, c in fila.items() if i <= limite}
+                if not fila:
+                    continue
             # En AIM-COM-FOR-003 el personal figura a la izquierda del cuadro de importes.
             # El cuadro comienza en la columna de unidad, no en la primera celda con texto.
             if estructura and partidas:
@@ -459,13 +506,21 @@ def _leer(hoja, formulas, inicio, columnas, usd=False, criterio_fecha=None):
                     and _texto(next(iter(fila.values()))) in ("0", "0.0", "0.00")):
                 continue
             if (estructura and partidas and pendiente is None and presentes == {"descripcion"}
-                    and columnas["subtotal"] + 1 in fila
-                    and _texto(fila[columnas["subtotal"] + 1]) in ("0", "0.0", "0.00")):
-                # Texto que continúa la descripción de la partida. La columna
-                # auxiliar en soles contiene una fórmula de valor cero.
+                    and (("item" in columnas and set(fila) == {columnas["descripcion"]})
+                         or _texto(fila.get(columnas["subtotal"] + 1)) in ("0", "0.0", "0.00"))):
+                # El formato AIM permite procedimientos sin ítem bajo una partida.
+                # Algunas versiones también incluyen un cero en la columna auxiliar.
                 partidas[-1]["descripcion"] += "\n" + _texto(fila[columnas["descripcion"]])
                 continue
             es_capitulo = False
+            campo_total = "total_capitulo" if "total_capitulo" in columnas else "subtotal"
+            if oferta and presentes == {"item", "descripcion", campo_total}:
+                item = _texto(fila[columnas["item"]])
+                if ruta(item) and re.search(r"\.0+$", item):
+                    valor = _numero(fila[columnas[campo_total]], "subtotal", cabecera.get("moneda_origen") == "USD")
+                    totales_oferta.append((n, len(partidas), ruta(item), Decimal(valor)))
+                    presentes.remove(campo_total)
+                    es_capitulo = True
             if estructura and presentes == {"item", "descripcion", "subtotal"}:
                 pos = columnas["subtotal"]
                 fin = _suma_capitulo(origen[pos], n)
@@ -512,6 +567,17 @@ def _leer(hoja, formulas, inicio, columnas, usd=False, criterio_fecha=None):
         raise ValueError(f"{hoja.title}, fila {pendiente}: título sin partidas o partida incompleta")
     if not partidas:
         raise ValueError(f"{hoja.title}: no se encontraron partidas")
+    # Los XLS binarios conservan el importe del capítulo, pero no su fórmula SUM.
+    for n, desde, grupo, esperado in totales_oferta:
+        suma = Decimal(0)
+        tiene_partidas = False
+        for i in range(desde, len(partidas)):
+            if not subordinado(ruta(partidas[i]["item"]), grupo):
+                break
+            tiene_partidas = True
+            suma += Decimal(partidas[i]["subtotal"])
+        if not tiene_partidas or suma.quantize(Decimal("0.01"), ROUND_HALF_UP) != esperado.quantize(Decimal("0.01"), ROUND_HALF_UP):
+            raise ValueError(f"{hoja.title}, fila {n}: el subtotal del capítulo no coincide con sus partidas")
     for inicio_grupo, fin, esperado in capitulos:
         importes = [v for fila, v in parciales.items() if inicio_grupo < fila <= fin]
         if (not importes or fin not in parciales or any(inicio_grupo < otra <= fin for otra, _, _ in capitulos)
@@ -522,8 +588,8 @@ def _leer(hoja, formulas, inicio, columnas, usd=False, criterio_fecha=None):
     return {"cabecera": cabecera, "partidas": partidas, "totales": totales, "avisos": avisos}
 
 
-def leer_excel(ruta, hoja=None, *, usd=False, criterio_fecha=None):
-    """Lee libros y plantillas. Si hay varias hojas de partidas se exige el nombre."""
+def leer_excel(ruta, hoja=None, *, usd=False, criterio_fecha=None, primera_hoja=False):
+    """En Crear se procesa la primera hoja visible, aun si otras también contienen partidas."""
     archivo = Path(ruta)
     extension = archivo.suffix.lower()
     if extension not in FORMATOS:
@@ -535,8 +601,12 @@ def leer_excel(ruta, hoja=None, *, usd=False, criterio_fecha=None):
     opciones = {"read_only": True, "keep_links": False}
     try:
         with closing(load_workbook(BytesIO(datos), data_only=True, **opciones)) as libro:
+            if primera_hoja and not hoja:
+                hoja = primera_visible(libro)
             tabla, inicio, columnas = _elegir(libro, hoja, usd)
             with closing(load_workbook(BytesIO(datos), data_only=False, **opciones)) as formulas:
-                return _leer(tabla, formulas[tabla.title], inicio, columnas, usd, criterio_fecha)
+                doc = _leer(tabla, formulas[tabla.title], inicio, columnas, usd, criterio_fecha)
+                doc["hoja"] = tabla.title
+                return doc
     except (BadZipFile, KeyError, OSError) as error:
         raise ValueError("El libro no es válido. Comprueba el formato y el cifrado de Excel.") from error

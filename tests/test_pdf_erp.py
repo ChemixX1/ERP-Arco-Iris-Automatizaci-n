@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image, ImageDraw, ImageFont
 
-from cotiza.pdf_erp import _cabecera_comercial, _numero, _partidas, _verificar, leer_pdf
+from cotiza.pdf_erp import _cabecera_comercial, _importe_celda, _numero, _partidas, _verificar, leer_pdf
 from cotiza.resumen import leer_resumen
 
 
@@ -47,6 +47,12 @@ class TestPdf(unittest.TestCase):
         for valor in ("12,50", "12,50.00", "", "1.000,00", "NaN"):
             with self.subTest(valor=valor), self.assertRaises(ValueError):
                 _numero(valor)
+
+    def test_lee_importes_con_signo_dolar(self):
+        self.assertEqual(_importe_celda("$ 954.84"), "954.84")
+        self.assertEqual(_importe_celda("$1,126.71"), "1126.71")
+        self.assertEqual(_importe_celda("US$ 954.84"), "954.84")
+        self.assertEqual(_importe_celda("S/ 954.84"), "954.84")
 
     def test_agrupador_sobrevive_al_cambio_de_pagina_y_no_fusiona_filas(self):
         inicio = pagina(["1", "Trabajo\nprincipal", "", "", "", ""])
@@ -182,3 +188,19 @@ class TestResumen(unittest.TestCase):
         self.assertEqual(datos["totales"]["subtotal"], "3313843.31")
         self.assertEqual(datos["totales"]["total"], "4042888.84")
         self.assertEqual(datos["totales"]["total_con_igv"], "4770608.83")
+
+
+class PruebaFuentes(unittest.TestCase):
+    def test_cmap_con_varios_segmentos_conserva_cada_cifra(self):
+        # Dos segmentos con salto, como en las fuentes del ERP: «19:30» se leía «6DE85».
+        from io import BytesIO
+        from struct import pack
+        from pdfminer.pdffont import TrueTypeFont
+        import cotiza.fuentes_pdf  # noqa: F401
+        glifos = [1004 + n for n in range(10)] + [855]
+        datos = pack(">HH4H", 64, 0, 6, 0, 0, 0) + pack(">3H", 0x39, 0x3A, 0xFFFF) + pack(">H", 0)
+        datos += pack(">3H", 0x30, 0x3A, 0xFFFF) + pack(">3h", 0, 0, 1) + pack(">3H", 6, 24, 0) + pack(">11H", *glifos)
+        mapa = {}
+        TrueTypeFont.parse_cmap_format_4(None, BytesIO(datos), mapa)
+        inverso = {glifo: chr(codigo) for codigo, glifo in mapa.items()}
+        self.assertEqual("".join(inverso[g] for g in (1005, 1013, 855, 1007, 1004)), "19:30")

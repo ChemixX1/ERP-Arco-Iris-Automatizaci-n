@@ -73,6 +73,7 @@ class MonedaTest(TestCase):
         self.assertIsNone(plan["conversionRate"])
         self.assertEqual(plan["erpTotal"], "200.00")
         self.assertEqual(self.request(rate="3.7525")["erpTotal"], "750.50")
+        self.assertEqual(self.request(currency="PEN", rate="3.75")["fileCurrency"], "PEN")
 
     def test_global_en_dolares_no_multiplica_dos_veces_y_no_duplica(self):
         self.sheet["C2"] = "HH"
@@ -109,31 +110,39 @@ class MonedaTest(TestCase):
         self.sheet["B1"] = "Tipo de cambio: 3.25"
         self.book.save(self.path)
         self.assertEqual(self.request()["erpTotal"], "750.00")
-        with self.assertRaisesRegex(ValueError, "dólares"):
-            self.request(currency="PEN", rate="")
+        pendiente = self.request(currency="PEN", rate="")
+        self.assertEqual(pendiente["required"]["needsRate"], True)
+        self.assertEqual(pendiente["required"]["currency"], "USD")
+        self.assertEqual(self.request(currency="PEN", rate="3.75")["erpTotal"], "750.00")
 
-    def test_rechaza_monedas_incompatibles(self):
+    def test_archivo_en_soles_ajusta_el_filtro(self):
         for cell, text in [("E1", "Precio S/"), ("F2", "S/ 150.00"), ("A4", "Total S/")]:
             original = self.sheet[cell].value
             self.sheet[cell] = text
             self.book.save(self.path)
-            with self.subTest(cell=cell), self.assertRaisesRegex(ValueError, "soles"):
-                self.request()
+            with self.subTest(cell=cell):
+                plan = self.request()
+                self.assertEqual(plan["fileCurrency"], "PEN")
+                self.assertIsNone(plan["conversionRate"])
+                self.assertEqual(plan["erpTotal"], "200.00")
             self.sheet[cell] = original
         self.sheet.insert_rows(1)
         self.sheet["A1"] = "Moneda: SOLES"
         self.book.save(self.path)
-        with self.assertRaisesRegex(ValueError, "soles"):
-            self.request()
-        self.assertFalse(self.session.mock_calls)
+        plan = self.request()
+        self.assertEqual(plan["fileCurrency"], "PEN")
+        self.assertEqual(plan["erpTotal"], "200.00")
+        self.session.guardar.assert_not_called()
 
     def test_rechaza_tasa_invalida_antes_del_erp(self):
-        for rate in ("", "0", "0.09", "10.01", "375", "3e2", "3,5.1", "3.12345678901"):
+        pendiente = self.request(rate="")
+        self.assertEqual(pendiente["required"]["needsRate"], True)
+        self.assertEqual(pendiente["required"]["currency"], "USD")
+        for rate in ("0", "0.09", "10.01", "375", "3e2", "3,5.1", "3.12345678901"):
             with self.subTest(rate=rate), self.assertRaises(ValueError):
                 self.request(rate=rate)
-        with self.assertRaises(ValueError):
-            self.request(currency="PEN", rate="3.75")
-        self.assertFalse(self.session.mock_calls)
+        self.assertEqual(self.request(currency="PEN", rate="3.75")["erpTotal"], "200.00")
+        self.session.guardar.assert_not_called()
 
     def test_conservadas_no_se_convierten(self):
         self.current.update(

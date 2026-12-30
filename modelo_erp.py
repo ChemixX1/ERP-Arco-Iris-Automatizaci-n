@@ -1,6 +1,8 @@
 """Construcción y cotejo del formulario nativo, sin ejecutar scripts del ERP."""
-from decimal import Decimal, ROUND_HALF_UP
+from collections import Counter
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 from hashlib import sha256
+from html import unescape
 from urllib.parse import urlencode
 import json
 import re
@@ -63,6 +65,26 @@ def cabecera(pagina, existente):
     return arbol,m
 
 
+def mismo_importe(enviado, guardado):
+    """El ERP puede devolver el mismo precio con otro redondeo o recorte decimal."""
+    try:
+        origen, actual = Decimal(str(enviado or 0)), Decimal(str(guardado or 0))
+    except (InvalidOperation, ValueError):
+        return False
+    if origen == actual:
+        return True
+    for escala in (Decimal("0.01"), Decimal("0.001"), Decimal("0.0001")):
+        if origen.quantize(escala, ROUND_HALF_UP) == actual or origen.quantize(escala, ROUND_DOWN) == actual:
+            return True
+        if actual.quantize(escala, ROUND_HALF_UP) == origen:
+            return True
+    return False
+
+
+def _texto_erp(valor):
+    return re.sub(r"\\(.)", r"\1", unescape(str(valor or "")))
+
+
 def otros_guardados(pagina, numero):
     # Solo se admite la estructura conocida de un concepto en Otros por partida.
     # No evaluar JavaScript ni borrar cargos, materiales u otros desgloses.
@@ -73,13 +95,16 @@ def otros_guardados(pagina, numero):
     patron = re.compile(
         r"\{\s*id:\s*['\"][^'\"]+['\"]\s*,\s*"
         + "".join(k+r":\s*\[\s*\]\s*,\s*" for k in ("cargos","materiales","equipos","transportes","viaticos","seguros"))
-        + r"otros:\s*\[\s*\{\s*item:\s*0\s*,\s*descripcion:\s*"+chr(96)
-        + r"([^"+chr(96)+r"\\]*)"+chr(96)+r"\s*,\s*precio:\s*(\d+(?:\.\d+)?)\s*,?\s*\}\s*,?\s*\]\s*,\s*"
+        + r"otros:\s*\[\s*\{\s*item:\s*[01]\s*,\s*descripcion:\s*(?:"
+        + r"`((?:\\.|[^`\\])*)`|'((?:\\.|[^'\\])*)'|\"((?:\\.|[^\"\\])*)\")"
+        + r"\s*,\s*precio:\s*(\d+(?:\.\d+)?)\s*,?\s*\}\s*,?\s*\]\s*,\s*"
         + r"proveedores:\s*\[\s*\]\s*,?\s*\}\s*,?",re.S)
     encontrados = patron.findall(texto)
     if len(encontrados)!=numero or patron.sub("",texto).strip():
         raise ValueError("La ficha contiene desgloses que no se pueden sustituir al completar.")
-    return [dict(orden=i,item=0,descripcion=t,precio=p) for i,(t,p) in enumerate(encontrados)]
+    return [dict(orden=i, item=0, descripcion=_texto_erp(next((parte for parte in partes[:3] if parte), "")),
+                 precio=partes[3])
+            for i, partes in enumerate(encontrados)]
 
 
 def leer_actual(reg,pagina):
@@ -95,7 +120,8 @@ def leer_actual(reg,pagina):
         c={clase:valor(e) for e in tr.xpath(".//input|.//textarea") for clase in e.classes}
         m["detalles"].append(dict(orden=i,codigo=c["codigo"],descripcion=c["descripcion"],
             cantidad=c["cantidad"],unidadMedida=c["unidadmedida"],agrupador=c["agrupador"]))
-        if Decimal(m["otros"][i]["precio"]) != Decimal(tr.attrib["data-precio"]):
+        precio_fila = tr.attrib.get("data-precio")
+        if precio_fila is not None and not mismo_importe(m["otros"][i]["precio"], precio_fila):
             raise ValueError("El precio guardado tiene un desglose diferente.")
     return m
 
@@ -125,10 +151,15 @@ def cliente_para_crear(s, cab, empresa):
     return cliente
 
 
-def nuevo(s,cab,op):
+def nuevo(s, cab, op, *, desde_excel=False):
     cliente = cliente_para_crear(s, cab, op.get("company", "").strip())
     arbol,m=cabecera(s._consulta(NUEVO),False)
-    area=s._area(op.get("area") or cab.get("area"))
+    if desde_excel:
+        area = s._area("Servicios Industriales", gerencia="Gerencia de Operaciones")
+        if not area:
+            raise ValueError("No se encontró un área única de Servicios Industriales en Gerencia de Operaciones del ERP.")
+    else:
+        area = s._area(op.get("area") or cab.get("area"))
     falta_asunto=not (cab.get("descripcion") or m.get("descripcion") or "").strip()
     if not area:
         areas=sorted({a["nombre"] for a in s._areas() if a.get("nombre")})
@@ -190,8 +221,10 @@ def importe(m):
 
 class OpcionesPendientes(ValueError):
     """El archivo es legible y necesita datos adicionales antes de preparar el envío."""
-    def __init__(self, tasa, servicios, areas=None, asunto=False):
+    def __init__(self, tasa, servicios, areas=None, asunto=False, moneda=None):
         self.datos = dict(needsRate=tasa, services=servicios)
+        if moneda:
+            self.datos["currency"] = moneda
         if areas:
             self.datos["areas"] = areas
         if asunto:
@@ -213,6 +246,12 @@ def validar_origen(documento, op):
         cab["ruc"] = op["ruc"].strip()
     documento = {**documento, "cabecera": cab}
     control = validar(documento)
+    if op["mode"] == "crear" and "hoja" in documento:
+        for campo, etiqueta in (("gastos", "gastos generales"), ("utilidad", "utilidad")):
+            diferencia = abs(Decimal(control["desvios"].get(campo, "0")))
+            if diferencia > Decimal("0.01"):
+                raise ValueError(f"Los importes no cuadran. Revisa el porcentaje y el importe de {etiqueta} "
+                                 f"en la hoja {documento['hoja']}. La diferencia es de {diferencia:.2f}.")
     if control["diferencias"] or any(abs(Decimal(v)) > Decimal("0.01") for v in control["desvios"].values()):
         raise ValueError("Los importes no cuadran con el archivo. Revisa la cotización.")
     return documento
@@ -237,8 +276,49 @@ def resumen_conversion(origen, convertidas, indices):
     return dict(usd=str(redondear(usd)), pen=str(redondear(pen)), lines=filas)
 
 
+def buscar_servicio(catalogo, valor):
+    if valor:
+        return coincidir(catalogo, "Nombre", valor) or coincidir(catalogo, "Codigo", valor)
+
+
+def servicio_del_excel(catalogo, cab, lineas):
+    """Resuelve solo valores presentes en el documento y vigentes en el ERP."""
+    codigo = cab.get("codigo_servicio")
+    if codigo:
+        return buscar_servicio(catalogo, codigo)
+
+    def en_texto(valor):
+        texto = " " + re.sub(r"[^A-Z0-9]+", " ", normal(valor)) + " "
+        # Los presupuestos también usan «resane de pinturas» y «pintado de ...».
+        texto = re.sub(r"\b(PINTURAS|PINTAD[OA]S?)\b", "PINTURA", texto)
+        texto = re.sub(r"\bOBRA CIVIL\b", "OBRAS CIVILES", texto)
+        return [r for r in catalogo if r.get("Nombre") and
+                " " + normal(r["Nombre"]) + " " in texto]
+
+    for campo in ("servicio", "descripcion"):
+        valor = cab.get(campo)
+        if not valor:
+            continue
+        exacto = buscar_servicio(catalogo, valor)
+        if exacto:
+            return exacto
+        opciones = en_texto(valor)
+        if opciones or campo == "servicio":
+            return opciones[0] if len(opciones) == 1 else None
+
+    # Un único servicio explícito en las partidas puede completar las filas vacías.
+    codigos = [buscar_servicio(catalogo, f["codigo"]) for f in lineas if f.get("codigo")]
+    if codigos:
+        return codigos[0] if all(dato == codigos[0] for dato in codigos) else None
+    for campo in ("agrupador", "descripcion"):
+        opciones = en_texto(" / ".join({f[campo] for f in lineas if f.get(campo)}))
+        if opciones:
+            return opciones[0] if len(opciones) == 1 else None
+
+
 def preparar_validado(s,documento,op):
     completar=op["mode"]=="completar"
+    crear_excel = not completar and "hoja" in documento
     # La selección del operador manda. Las referencias del archivo solo son valores por defecto.
     original=documento["cabecera"]
     dest=""
@@ -256,26 +336,29 @@ def preparar_validado(s,documento,op):
     usados={r["codigo"] for r in existentes if r["codigo"]}
     servicio=op.get("service","").strip() or (next(iter(usados)) if len(usados)==1 else "")
 
+    moneda_archivo = "USD" if original.get("moneda_origen") == "USD" else "PEN"
+
     def pedir_servicio(catalogo, tasa=False):
         opciones=sorted({r["Nombre"].upper() for r in catalogo if r.get("Nombre")})
         if not opciones:
             raise ValueError("El catálogo del ERP no devolvió servicios disponibles.")
-        raise OpcionesPendientes(tasa,opciones)
+        raise OpcionesPendientes(tasa, opciones, moneda=moneda_archivo)
 
     if original.get("moneda_origen")=="USD" and not original.get("valor_cambio"):
         if not servicio and any(not f.get("codigo") for f in documento["partidas"][previas:]):
             pedir_servicio(s._datos(6),True)
-        raise OpcionesPendientes(True,[])
+        raise OpcionesPendientes(True, [], moneda="USD")
 
     unidades=UnidadesERP(s._datos(7))
     doc=para_erp(documento, unidades, cambiar_m=op.get("squareMeters", True))
     cab=doc["cabecera"]
     tipo_cambio = cab.get("valor_cambio") if original.get("moneda_origen") == "USD" else None
     if not completar:
-        m,nombre,ruc=nuevo(s,cab,op)
+        m,nombre,ruc=nuevo(s,cab,op,desde_excel=crear_excel)
     lineas=doc["partidas"]
     anterior=huella(m)
-    diferencias,nuevas=comparar(lineas,m)
+    diferencias,nuevas,sobrantes=comparar(lineas,m)
+    reemplazar_todo=completar and op.get("strategy")=="replaceAll"
     reemplazos={}
     conservadas=0
     if diferencias:
@@ -290,7 +373,7 @@ def preparar_validado(s,documento,op):
         if (seleccion.get("key")!=llave or not isinstance(acciones,list) or
                 len(acciones)!=len(diferencias) or any(a not in ("keep","replace","append") for a in acciones)):
             raise RevisionPendiente(dict(key=llave,code=dest,client=nombre,conflicts=diferencias,conversionRate=tipo_cambio,
-                matched=len(lineas)-len(diferencias)-len(nuevas),newCount=len(nuevas),
+                fileCurrency=moneda_archivo, matched=len(lineas)-len(diferencias)-len(nuevas),newCount=len(nuevas),
                 extraCount=max(0,previas-len(lineas))))
         for par,accion in zip(diferencias,acciones,strict=True):
             i=par["sourceIndex"]
@@ -302,18 +385,41 @@ def preparar_validado(s,documento,op):
                 conservadas+=1
 
     catalogo=s._datos(6) if nuevas or reemplazos else []
-    def buscar_servicio(valor):
-        if valor:
-            return coincidir(catalogo,"Nombre",valor) or coincidir(catalogo,"Codigo",valor)
+    servicio_excel = None
+    if crear_excel and any(not f.get("codigo") for f in lineas):
+        servicio_excel = servicio_del_excel(catalogo, cab, lineas)
+        if not servicio_excel and cab.get("codigo_servicio"):
+            raise ValueError("El código de servicio de la cabecera no coincide con el catálogo del ERP.")
+        if not servicio_excel and not servicio:
+            # Solo proponer nombres que identifican una única entrada activa.
+            nombres = [str(r.get("Nombre") or "").strip() for r in catalogo]
+            repeticiones = Counter(map(normal, nombres))
+            unicos = [nombre for nombre in nombres if nombre and repeticiones[normal(nombre)] == 1]
+            if not unicos:
+                raise ValueError("El catálogo del ERP no devolvió servicios con nombre único.")
+            for i, fila in enumerate(lineas, 1):
+                if fila.get("codigo") and not buscar_servicio(catalogo, fila["codigo"]):
+                    raise ValueError(f"El servicio de la partida {i} no coincide con el catálogo del ERP. Revisa el código en el Excel.")
+            raise OpcionesPendientes(False, sorted(unicos))
 
     cambios = sorted([*nuevas, *reemplazos])
     for i in cambios:
         f=lineas[i]
         j=reemplazos.get(i,len(m["detalles"]))
         previo=existentes[j]["codigo"] if i in reemplazos else ""
-        dato=buscar_servicio(f.get("codigo") or previo or servicio)
-        if not dato and op.get("service"):
-            dato=buscar_servicio(op["service"].strip())
+        codigo_fila = f.get("codigo") or previo
+        if codigo_fila:
+            dato = buscar_servicio(catalogo, codigo_fila)
+            if not dato and not crear_excel and op.get("service"):
+                dato = buscar_servicio(catalogo, op["service"].strip())
+        else:
+            dato = servicio_excel or buscar_servicio(catalogo, servicio)
+        if not dato and crear_excel:
+            if not catalogo:
+                raise ValueError("El catálogo del ERP no devolvió servicios disponibles.")
+            if f.get("codigo"):
+                raise ValueError(f"El servicio de la partida {i+1} no coincide con el catálogo del ERP. Revisa el código en el Excel.")
+            raise ValueError("El servicio seleccionado para la obra ya no está disponible en el ERP. Vuelve a preparar la cotización.")
         if not dato:
             pedir_servicio(catalogo)
         detalle=dict(orden=j,codigo=dato["Nombre"].upper(),descripcion=f["descripcion"],
@@ -325,6 +431,16 @@ def preparar_validado(s,documento,op):
         else:
             m["detalles"].append(detalle)
             m["otros"].append(otro)
+    # Reemplazar todo deja solo las partidas del archivo. Las que sobran en el ERP se quitan.
+    quitadas=0
+    if reemplazar_todo and sobrantes:
+        for j in sorted(sobrantes, reverse=True):
+            del m["detalles"][j]
+            del m["otros"][j]
+        quitadas=len(sobrantes)
+        for i,(detalle,otro) in enumerate(zip(m["detalles"],m["otros"],strict=True)):
+            detalle["orden"]=i
+            otro["orden"]=i
     if cambios:
         unidades.verificar(m["detalles"])
     archivo={**m}
@@ -334,11 +450,11 @@ def preparar_validado(s,documento,op):
     def tasas(modelo):
         return [float(modelo[k] or 0) for k in TASAS.values()]
     # previous cuenta las partidas intactas. Una sustitución también requiere confirmación y envío.
-    resumen=dict(code=dest,client=nombre,subject=m["descripcion"],previous=previas-len(reemplazos),
-                 count=len(m["detalles"]),updated=len(reemplazos),kept=conservadas,
+    resumen=dict(code=dest,client=nombre,subject=m["descripcion"],previous=previas-len(reemplazos)-quitadas,
+                 count=len(m["detalles"]),updated=len(reemplazos),kept=conservadas,removed=quitadas,
                  erpTotal=importe(m),fileTotal=importe(archivo),erpRates=tasas(m),fileRates=tasas(archivo),
                  payment=m["condicionPago"],areaId=m["areaId"],currency="S/",original=anterior,
-                 conversionRate=tipo_cambio)
+                 conversionRate=tipo_cambio, fileCurrency=moneda_archivo)
     ajustes = []
     for i in cambios:
         fila, fuente = lineas[i], documento["partidas"][i]
@@ -351,5 +467,7 @@ def preparar_validado(s,documento,op):
                        squareMeters=sum(a["kind"]=="m2" for a in ajustes))
     if tipo_cambio and cambios:
         resumen["conversion"] = resumen_conversion(documento["partidas"], lineas, cambios)
+        if crear_excel and documento.get("tasa_documento"):
+            resumen["documentRate"] = documento["tasa_documento"]
     resumen["token"]=huella([m,archivo,resumen])
     return resumen,m,archivo,ruc
